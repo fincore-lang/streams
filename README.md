@@ -8,7 +8,7 @@ Think **Feldera / Materialize / Kafka Streams** compiled into a **184 KB standal
 
 ```sh
 # 1. Start Redpanda, topic initializer, Redpanda Console, and finc-streams:
-sudo docker compose up -d --build
+docker compose up -d --build
 
 # 2. Open the embedded Live DBSP Dashboard:
 #    http://localhost:8080
@@ -17,10 +17,10 @@ sudo docker compose up -d --build
 #    http://localhost:8081
 #
 # 4. Or tail the live Δalert output stream directly from Redpanda:
-sudo docker compose exec redpanda rpk topic consume fraud-alerts --brokers 172.28.0.10:9092 -o start
+docker compose exec redpanda rpk topic consume fraud-alerts --brokers 172.28.0.10:9092 -o start
 
 # 5. Test WAL crash recovery:
-sudo docker compose restart finc-streams
+docker compose restart finc-streams
 ```
 
 Every button/form in the dashboard sends events through the full live pipeline:
