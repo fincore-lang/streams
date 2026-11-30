@@ -1,6 +1,7 @@
 // Package kafka implements a zero-libc, zero-GC Apache Kafka / Redpanda binary
-// TCP wire protocol client (ApiVersions, Metadata, Produce v0, Fetch v0) with
-// IEEE CRC32 message checksums — isolated to `Net, Div` ONLY (zero FS/Exec/Env/Unsafe).
+// TCP wire protocol client (ApiVersions v0, Metadata v0, Produce v3, Fetch v4)
+// with KIP-98 RecordBatch v2 (magic=2), zigzag varints, and Castagnoli CRC-32C
+// checksums — isolated to `Net, Div` ONLY (zero FS/Exec/Env/Unsafe).
 package kafka with Net, Div
 
 const (
@@ -8,6 +9,9 @@ const (
 	ApiFetch       i16 = 1
 	ApiMetadata    i16 = 3
 	ApiApiVersions i16 = 18
+
+	ProduceVersion i16 = 3
+	FetchVersion   i16 = 4
 
 	MaxWireBuf     usize = 65536
 	MaxFetchedRecs usize = 64
@@ -42,20 +46,71 @@ func getBE64(src const []byte, off usize) u64 {
 	return (u64(getBE32(src, off)) << 32) | u64(getBE32(src, off+4))
 }
 
-// CRC32 computes the standard IEEE 802.3 CRC-32 (polynomial 0xEDB88320) used by Kafka.
-func CRC32(data const []byte) u32 {
+// CRC32C computes the Castagnoli CRC-32C (reversed polynomial 0x82F63B78)
+// mandated by Kafka KIP-98 RecordBatch v2 (magic=2) and Redpanda.
+func CRC32C(data const []byte) u32 {
 	var crc u32 = 0xffffffff
 	for i := usize(0); i < len(data); i++ {
 		crc ^= u32(data[i])
 		for b := u32(0); b < 8; b++ {
 			if (crc & 1) != 0 {
-				crc = (crc >> 1) ^ 0xedb88320
+				crc = (crc >> 1) ^ 0x82f63b78
 			} else {
 				crc = crc >> 1
 			}
 		}
 	}
 	return ^crc
+}
+
+// putVarint writes a Kafka zigzag-encoded signed 64-bit varint.
+func putVarint(dst []byte, pos usize, v i64) usize {
+	var u u64 = 0
+	if v < 0 {
+		u = (u64(-(v + 1)) << 1) | 1
+	} else {
+		u = u64(v) << 1
+	}
+	for step := usize(0); step < 10; step++ {
+		if pos >= len(dst) {
+			return pos
+		}
+		if (u & ^u64(0x7f)) == 0 {
+			dst[pos] = byte(u)
+			return pos + 1
+		}
+		dst[pos] = byte((u & 0x7f) | 0x80)
+		pos++
+		u = u >> 7
+	}
+	return pos
+}
+
+func varintSize(v i64) usize {
+	var tmp [10]byte
+	return putVarint(tmp[:], 0, v)
+}
+
+// getVarint reads a Kafka zigzag-encoded signed 64-bit varint from src[pos:end].
+func getVarint(src const []byte, pos usize, end usize) (i64, usize, bool) {
+	var u u64 = 0
+	var shift u64 = 0
+	for step := usize(0); step < 10; step++ {
+		if pos >= end {
+			return 0, pos, false
+		}
+		b := src[pos]
+		pos++
+		u |= u64(b&0x7f) << shift
+		if (b & 0x80) == 0 {
+			if (u & 1) != 0 {
+				return -i64(u>>1) - 1, pos, true
+			}
+			return i64(u >> 1), pos, true
+		}
+		shift += 7
+	}
+	return 0, pos, false
 }
 
 func putKafkaStr(dst []byte, pos usize, s string) usize {
@@ -72,7 +127,7 @@ func putKafkaStr(dst []byte, pos usize, s string) usize {
 }
 
 func putReqHeader(dst []byte, apiKey i16, apiVer i16, corrID i32, clientID string) usize {
-	// Bytes 0..4 reserved for 32-bit frame length
+	// Bytes 0..4 reserved for 32-bit big-endian frame length
 	putBE16(dst, 4, u16(apiKey))
 	putBE16(dst, 6, u16(apiVer))
 	putBE32(dst, 8, u32(corrID))
@@ -85,6 +140,72 @@ func finishFrame(dst []byte, endPos usize) usize {
 	}
 	putBE32(dst, 0, u32(endPos-4))
 	return endPos
+}
+
+// encodeRecordBatchV2 writes a single-record KIP-98 RecordBatch (magic=2, CRC32C).
+func encodeRecordBatchV2(dst []byte, pos usize, baseOffset i64, key const []byte, val const []byte) usize {
+	keyLenVar := i64(-1)
+	if len(key) > 0 {
+		keyLenVar = i64(len(key))
+	}
+	// Record body after its own varint length:
+	// attrs(1) + tsDelta(1) + offDelta(1) + keyLenVar + key + valLenVar + val + headersCount(1)
+	recBodyLen := 1 + varintSize(0) + varintSize(0) + varintSize(keyLenVar) + len(key) + varintSize(i64(len(val))) + len(val) + varintSize(0)
+	recTotalLen := varintSize(i64(recBodyLen)) + recBodyLen
+	batchPayloadAfterLen := 49 + recTotalLen // 61-byte header minus baseOffset(8) & batchLength(4) = 49
+	if pos+12+batchPayloadAfterLen > len(dst) {
+		return 0
+	}
+
+	putBE64(dst, pos, u64(baseOffset)) // baseOffset
+	pos += 8
+	putBE32(dst, pos, u32(batchPayloadAfterLen)) // batchLength
+	pos += 4
+	putBE32(dst, pos, 0) // partitionLeaderEpoch = 0
+	pos += 4
+	dst[pos] = 2 // magic = 2 (RecordBatch v2)
+	pos += 1
+	crcOff := pos
+	pos += 4 // CRC32C placeholder
+	crcStart := pos
+
+	putBE16(dst, pos, 0) // attributes = 0 (uncompressed, CreateTime)
+	pos += 2
+	putBE32(dst, pos, 0) // lastOffsetDelta = 0 (1 record)
+	pos += 4
+	putBE64(dst, pos, 0) // baseTimestamp
+	pos += 8
+	putBE64(dst, pos, 0) // maxTimestamp
+	pos += 8
+	putBE64(dst, pos, 0xffffffffffffffff) // producerId = -1
+	pos += 8
+	putBE16(dst, pos, 0xffff) // producerEpoch = -1
+	pos += 2
+	putBE32(dst, pos, 0xffffffff) // baseSequence = -1
+	pos += 4
+	putBE32(dst, pos, 1) // recordsCount = 1
+	pos += 4
+
+	// Record #0
+	pos = putVarint(dst, pos, i64(recBodyLen))
+	dst[pos] = 0 // record attributes
+	pos++
+	pos = putVarint(dst, pos, 0) // timestampDelta
+	pos = putVarint(dst, pos, 0) // offsetDelta
+	pos = putVarint(dst, pos, keyLenVar)
+	for i := usize(0); i < len(key); i++ {
+		dst[pos+i] = key[i]
+	}
+	pos += len(key)
+	pos = putVarint(dst, pos, i64(len(val)))
+	for i := usize(0); i < len(val); i++ {
+		dst[pos+i] = val[i]
+	}
+	pos += len(val)
+	pos = putVarint(dst, pos, 0) // headersCount = 0
+
+	putBE32(dst, crcOff, CRC32C(dst[crcStart:pos]))
+	return pos
 }
 
 // ---------------------------------------------------------------------------
@@ -109,14 +230,14 @@ func EncodeMetadataReq(dst []byte, corrID i32, clientID string, topic string) us
 	return finishFrame(dst, pos)
 }
 
-// EncodeProduceReq builds a Kafka Produce v0 frame for one keyed message.
+// EncodeProduceReq builds a Kafka Produce v3 frame with a KIP-98 RecordBatch v2.
 func EncodeProduceReq(dst []byte, corrID i32, clientID string, topic string, partition i32, key const []byte, val const []byte) usize {
-	msgBodyLen := 4 + 1 + 1 + 4 + len(key) + 4 + len(val) // crc + magic + attrs + key + val
-	msgSetLen := 8 + 4 + msgBodyLen                       // offset + msgSize + body
-	if len(dst) < 96+len(topic)+msgSetLen {
+	if len(dst) < 160+len(topic)+len(key)+len(val) {
 		return 0
 	}
-	pos := putReqHeader(dst, ApiProduce, 0, corrID, clientID)
+	pos := putReqHeader(dst, ApiProduce, ProduceVersion, corrID, clientID)
+	putBE16(dst, pos, 0xffff) // transactional_id = null (-1)
+	pos += 2
 	putBE16(dst, pos, 1) // acks = 1
 	pos += 2
 	putBE32(dst, pos, 5000) // timeout_ms = 5000
@@ -128,39 +249,14 @@ func EncodeProduceReq(dst []byte, corrID i32, clientID string, topic string, par
 	pos += 4
 	putBE32(dst, pos, u32(partition))
 	pos += 4
-	putBE32(dst, pos, u32(msgSetLen))
-	pos += 4
-
-	// MessageSet entry
-	putBE64(dst, pos, 0) // offset = 0
-	pos += 8
-	putBE32(dst, pos, u32(msgBodyLen))
-	pos += 4
-	crcOff := pos
-	pos += 4 // CRC32 placeholder
-	crcStart := pos
-	dst[pos] = 0   // magic = 0
-	dst[pos+1] = 0 // attributes = 0 (no compression)
-	pos += 2
-	if len(key) == 0 {
-		putBE32(dst, pos, 0xffffffff) // null key (-1)
-		pos += 4
-	} else {
-		putBE32(dst, pos, u32(len(key)))
-		pos += 4
-		for i := usize(0); i < len(key); i++ {
-			dst[pos+i] = key[i]
-		}
-		pos += len(key)
+	rsLenOff := pos
+	pos += 4 // record_set byte length placeholder
+	rsStart := pos
+	pos = encodeRecordBatchV2(dst, pos, 0, key, val)
+	if pos == 0 {
+		return 0
 	}
-	putBE32(dst, pos, u32(len(val)))
-	pos += 4
-	for i := usize(0); i < len(val); i++ {
-		dst[pos+i] = val[i]
-	}
-	pos += len(val)
-
-	putBE32(dst, crcOff, CRC32(dst[crcStart:pos]))
+	putBE32(dst, rsLenOff, u32(pos-rsStart))
 	return finishFrame(dst, pos)
 }
 
@@ -170,7 +266,7 @@ type ProduceResult struct {
 	BaseOffset i64
 }
 
-// ParseProduceResp parses a Produce v0 response body (bytes AFTER the 4-byte frame length).
+// ParseProduceResp parses a Produce v3 response body (bytes AFTER the 4-byte frame length).
 func ParseProduceResp(body const []byte) (ProduceResult, bool) {
 	var r ProduceResult
 	if len(body) < 10 {
@@ -182,6 +278,9 @@ func ParseProduceResp(body const []byte) (ProduceResult, bool) {
 		return r, false
 	}
 	pos := usize(8)
+	if pos+2 > len(body) {
+		return r, false
+	}
 	tLen := usize(getBE16(body, pos))
 	pos += 2 + tLen
 	if pos+4 > len(body) {
@@ -189,27 +288,31 @@ func ParseProduceResp(body const []byte) (ProduceResult, bool) {
 	}
 	nParts := getBE32(body, pos)
 	pos += 4
-	if nParts < 1 || pos+14 > len(body) {
+	// v3 partition response: partition(4) + error_code(2) + base_offset(8) + log_append_time_ms(8) = 22
+	if nParts < 1 || pos+22 > len(body) {
 		return r, false
 	}
-	// partition(4) + error_code(2) + base_offset(8)
 	r.ErrorCode = i16(getBE16(body, pos+4))
 	r.BaseOffset = i64(getBE64(body, pos+6))
 	return r, true
 }
 
-// EncodeFetchReq builds a Kafka Fetch v0 request frame for `(topic, partition, offset)`.
+// EncodeFetchReq builds a Kafka Fetch v4 request frame for `(topic, partition, offset)`.
 func EncodeFetchReq(dst []byte, corrID i32, clientID string, topic string, partition i32, offset i64, maxWaitMs i32, maxBytes i32) usize {
-	if len(dst) < 96+len(topic) {
+	if len(dst) < 112+len(topic) {
 		return 0
 	}
-	pos := putReqHeader(dst, ApiFetch, 0, corrID, clientID)
+	pos := putReqHeader(dst, ApiFetch, FetchVersion, corrID, clientID)
 	putBE32(dst, pos, 0xffffffff) // replica_id = -1 (ordinary consumer)
 	pos += 4
 	putBE32(dst, pos, u32(maxWaitMs))
 	pos += 4
 	putBE32(dst, pos, 1) // min_bytes = 1
 	pos += 4
+	putBE32(dst, pos, u32(maxBytes)) // max_bytes (Fetch v3+)
+	pos += 4
+	dst[pos] = 0 // isolation_level = 0 (READ_UNCOMMITTED, Fetch v4+)
+	pos += 1
 	putBE32(dst, pos, 1) // topics array len = 1
 	pos += 4
 	pos = putKafkaStr(dst, pos, topic)
@@ -219,7 +322,7 @@ func EncodeFetchReq(dst []byte, corrID i32, clientID string, topic string, parti
 	pos += 4
 	putBE64(dst, pos, u64(offset))
 	pos += 8
-	putBE32(dst, pos, u32(maxBytes))
+	putBE32(dst, pos, u32(maxBytes)) // partition_max_bytes
 	pos += 4
 	return finishFrame(dst, pos)
 }
@@ -241,22 +344,28 @@ type FetchBatch struct {
 	NextOffset    i64
 }
 
-// ParseFetchResp decodes a Kafka Fetch v0 response body (after 4-byte length),
-// validating each message's IEEE CRC32 and populating `out` with slice offsets into `body`.
+// ParseFetchResp decodes a Kafka Fetch v4 response body (after 4-byte frame length),
+// validating each RecordBatch v2 CRC32C checksum and populating `out` with slice
+// offsets pointing directly into `body`.
 func ParseFetchResp(body const []byte, out *FetchBatch) bool {
 	out.Count = 0
 	out.ErrorCode = 0
 	out.HighWatermark = 0
 	out.NextOffset = 0
-	if len(body) < 10 {
+	// Fetch v4 response header: corr_id(4) + throttle_time_ms(4) + responses_len(4)
+	if len(body) < 12 {
 		return false
 	}
 	out.CorrID = i32(getBE32(body, 0))
-	nTopics := getBE32(body, 4)
+	// body[4..8] = throttle_time_ms
+	nTopics := getBE32(body, 8)
 	if nTopics < 1 {
 		return false
 	}
-	pos := usize(8)
+	pos := usize(12)
+	if pos+2 > len(body) {
+		return false
+	}
 	tLen := usize(getBE16(body, pos))
 	pos += 2 + tLen
 	if pos+4 > len(body) {
@@ -264,78 +373,124 @@ func ParseFetchResp(body const []byte, out *FetchBatch) bool {
 	}
 	nParts := getBE32(body, pos)
 	pos += 4
-	if nParts < 1 || pos+18 > len(body) {
+	// partition(4) + error_code(2) + high_watermark(8) + last_stable_offset(8) + aborted_tx_len(4) = 26
+	if nParts < 1 || pos+26 > len(body) {
 		return false
 	}
-	// partition(4) + error_code(2) + high_watermark(8) + message_set_size(4)
 	out.ErrorCode = i16(getBE16(body, pos+4))
 	out.HighWatermark = i64(getBE64(body, pos+6))
-	msSize := usize(getBE32(body, pos+14))
-	pos += 18
-	msEnd := pos + msSize
-	if msEnd > len(body) {
-		msEnd = len(body)
+	// pos+14..pos+22 = last_stable_offset
+	abortedRaw := i32(getBE32(body, pos+22))
+	pos += 26
+	if abortedRaw > 0 {
+		skip := usize(abortedRaw) * 16 // producer_id(8) + first_offset(8)
+		if pos+skip > len(body) {
+			return false
+		}
+		pos += skip
+	}
+	if pos+4 > len(body) {
+		return false
+	}
+	rsLenRaw := i32(getBE32(body, pos))
+	pos += 4
+	if rsLenRaw <= 0 {
+		return true // empty fetch (no new messages yet)
+	}
+	rsEnd := pos + usize(rsLenRaw)
+	if rsEnd > len(body) {
+		rsEnd = len(body)
 	}
 
-	for step := usize(0); step < MaxFetchedRecs; step++ {
-		if pos+12 > msEnd || out.Count >= MaxFetchedRecs {
+	// Iterate over KIP-98 RecordBatch v2 blocks
+	for batchStep := usize(0); batchStep < MaxFetchedRecs; batchStep++ {
+		if pos+61 > rsEnd || out.Count >= MaxFetchedRecs {
 			break
 		}
-		off := i64(getBE64(body, pos))
-		msz := usize(getBE32(body, pos+8))
-		pos += 12
-		if pos+msz > msEnd || msz < 14 {
-			break // partial trailing message in Fetch max_bytes window
+		baseOff := i64(getBE64(body, pos))
+		batchLen := usize(getBE32(body, pos+8))
+		batchEnd := pos + 12 + batchLen
+		if batchEnd > rsEnd || batchLen < 49 {
+			break // partial trailing batch at Fetch max_bytes boundary
 		}
-		msgEnd := pos + msz
-		gotCRC := getBE32(body, pos)
-		if CRC32(body[pos+4:msgEnd]) != gotCRC {
+		magic := body[pos+16]
+		if magic != 2 {
 			return false
 		}
-		magic := body[pos+4]
-		mp := pos + 6 // past crc(4) + magic(1) + attrs(1)
-		if magic == 1 {
-			mp += 8 // v1 timestamp(int64)
-		}
-		if mp+4 > msgEnd {
+		gotCRC := getBE32(body, pos+17)
+		if CRC32C(body[pos+21:batchEnd]) != gotCRC {
 			return false
 		}
-		kLenRaw := i32(getBE32(body, mp))
-		mp += 4
-		var kOff u32 = 0
-		var kLen u32 = 0
-		if kLenRaw > 0 {
-			if mp+usize(kLenRaw) > msgEnd {
+		recCount := usize(getBE32(body, pos+57))
+		rp := pos + 61
+		for ri := usize(0); ri < recCount && ri < MaxFetchedRecs; ri++ {
+			if rp >= batchEnd || out.Count >= MaxFetchedRecs {
+				break
+			}
+			recLenI, rp1, ok0 := getVarint(body, rp, batchEnd)
+			if !ok0 || recLenI < 0 {
 				return false
 			}
-			kOff = u32(mp)
-			kLen = u32(kLenRaw)
-			mp += usize(kLenRaw)
-		}
-		if mp+4 > msgEnd {
-			return false
-		}
-		vLenRaw := i32(getBE32(body, mp))
-		mp += 4
-		var vOff u32 = 0
-		var vLen u32 = 0
-		if vLenRaw > 0 {
-			if mp+usize(vLenRaw) > msgEnd {
+			recEnd := rp1 + usize(recLenI)
+			if recEnd > batchEnd {
 				return false
 			}
-			vOff = u32(mp)
-			vLen = u32(vLenRaw)
+			rp = rp1
+			if rp >= recEnd {
+				return false
+			}
+			rp++ // record attributes (1 byte)
+			_, rp2, ok1 := getVarint(body, rp, recEnd) // timestampDelta
+			if !ok1 {
+				return false
+			}
+			offDelta, rp3, ok2 := getVarint(body, rp2, recEnd) // offsetDelta
+			if !ok2 {
+				return false
+			}
+			keyLenI, rp4, ok3 := getVarint(body, rp3, recEnd) // keyLength
+			if !ok3 {
+				return false
+			}
+			var kOff u32 = 0
+			var kLen u32 = 0
+			rp = rp4
+			if keyLenI > 0 {
+				if rp+usize(keyLenI) > recEnd {
+					return false
+				}
+				kOff = u32(rp)
+				kLen = u32(keyLenI)
+				rp += usize(keyLenI)
+			}
+			valLenI, rp5, ok4 := getVarint(body, rp, recEnd) // valueLength
+			if !ok4 {
+				return false
+			}
+			var vOff u32 = 0
+			var vLen u32 = 0
+			rp = rp5
+			if valLenI > 0 {
+				if rp+usize(valLenI) > recEnd {
+					return false
+				}
+				vOff = u32(rp)
+				vLen = u32(valLenI)
+				rp += usize(valLenI)
+			}
+			recOff := baseOff + offDelta
+			out.Recs[out.Count] = FetchedRecord{
+				Offset: recOff,
+				KeyOff: kOff,
+				KeyLen: kLen,
+				ValOff: vOff,
+				ValLen: vLen,
+			}
+			out.Count++
+			out.NextOffset = recOff + 1
+			rp = recEnd
 		}
-		out.Recs[out.Count] = FetchedRecord{
-			Offset: off,
-			KeyOff: kOff,
-			KeyLen: kLen,
-			ValOff: vOff,
-			ValLen: vLen,
-		}
-		out.Count++
-		out.NextOffset = off + 1
-		pos = msgEnd
+		pos = batchEnd
 	}
 	return true
 }
@@ -393,7 +548,7 @@ func (c *Client) roundTrip(conn *Conn, reqLen usize) (usize, error) with Div {
 	return respLen, nil
 }
 
-// Produce sends one message to `(topic, partition)` over an open broker TCP connection.
+// Produce sends one RecordBatch v2 message to `(topic, partition)` over TCP.
 func (c *Client) Produce(conn *Conn, topic string, partition i32, key const []byte, val const []byte) (ProduceResult, error) with Div {
 	var zero ProduceResult
 	cid := c.CorrSeq
@@ -413,7 +568,7 @@ func (c *Client) Produce(conn *Conn, topic string, partition i32, key const []by
 	return res, nil
 }
 
-// Fetch retrieves a batch of messages from `(topic, partition)` starting at `offset`.
+// Fetch retrieves RecordBatch v2 messages from `(topic, partition)` starting at `offset`.
 // Slices inside `batch` point into `c.RxBuf[:rxLen]`!
 func (c *Client) Fetch(conn *Conn, topic string, partition i32, offset i64, maxWaitMs i32, batch *FetchBatch) (usize, error) with Div {
 	cid := c.CorrSeq
@@ -432,9 +587,9 @@ func (c *Client) Fetch(conn *Conn, topic string, partition i32, offset i64, maxW
 	return rn, nil
 }
 
-// EncodeMockProduceResp encodes a valid Kafka Produce v0 response frame (for testing/broker).
+// EncodeProduceRespFrame encodes a valid Kafka Produce v3 response frame (for testing/broker).
 func EncodeProduceRespFrame(dst []byte, corrID i32, topic string, partition i32, errCode i16, baseOffset i64) usize {
-	if len(dst) < 32+len(topic) {
+	if len(dst) < 48+len(topic) {
 		return 0
 	}
 	putBE32(dst, 4, u32(corrID))
@@ -445,54 +600,37 @@ func EncodeProduceRespFrame(dst []byte, corrID i32, topic string, partition i32,
 	putBE32(dst, pos, u32(partition))
 	putBE16(dst, pos+4, u16(errCode))
 	putBE64(dst, pos+6, u64(baseOffset))
-	pos += 14
+	putBE64(dst, pos+14, 0) // log_append_time_ms = 0
+	pos += 22
+	putBE32(dst, pos, 0) // throttle_time_ms = 0
+	pos += 4
 	return finishFrame(dst, pos)
 }
 
-// EncodeFetchRespFrame encodes a valid Kafka Fetch v0 response frame carrying one message.
+// EncodeFetchRespFrame encodes a valid Kafka Fetch v4 response frame carrying one RecordBatch v2.
 func EncodeFetchRespFrame(dst []byte, corrID i32, topic string, partition i32, hwm i64, offset i64, key const []byte, val const []byte) usize {
-	msgBodyLen := 4 + 1 + 1 + 4 + len(key) + 4 + len(val)
-	msgSetLen := 8 + 4 + msgBodyLen
-	if len(dst) < 64+len(topic)+msgSetLen {
+	if len(dst) < 160+len(topic)+len(key)+len(val) {
 		return 0
 	}
 	putBE32(dst, 4, u32(corrID))
-	putBE32(dst, 8, 1)
-	pos := putKafkaStr(dst, 12, topic)
-	putBE32(dst, pos, 1)
+	putBE32(dst, 8, 0)  // throttle_time_ms = 0
+	putBE32(dst, 12, 1) // 1 topic
+	pos := putKafkaStr(dst, 16, topic)
+	putBE32(dst, pos, 1) // 1 partition
 	pos += 4
 	putBE32(dst, pos, u32(partition))
-	putBE16(dst, pos+4, 0) // error_code = 0
-	putBE64(dst, pos+6, u64(hwm))
-	putBE32(dst, pos+14, u32(msgSetLen))
-	pos += 18
-
-	putBE64(dst, pos, u64(offset))
-	putBE32(dst, pos+8, u32(msgBodyLen))
-	pos += 12
-	crcOff := pos
+	putBE16(dst, pos+4, 0)             // error_code = 0
+	putBE64(dst, pos+6, u64(hwm))      // high_watermark
+	putBE64(dst, pos+14, u64(hwm))     // last_stable_offset
+	putBE32(dst, pos+22, 0xffffffff)   // aborted_transactions = null (-1)
+	pos += 26
+	rsLenOff := pos
 	pos += 4
-	crcStart := pos
-	dst[pos] = 0
-	dst[pos+1] = 0
-	pos += 2
-	if len(key) == 0 {
-		putBE32(dst, pos, 0xffffffff)
-		pos += 4
-	} else {
-		putBE32(dst, pos, u32(len(key)))
-		pos += 4
-		for i := usize(0); i < len(key); i++ {
-			dst[pos+i] = key[i]
-		}
-		pos += len(key)
+	rsStart := pos
+	pos = encodeRecordBatchV2(dst, pos, offset, key, val)
+	if pos == 0 {
+		return 0
 	}
-	putBE32(dst, pos, u32(len(val)))
-	pos += 4
-	for i := usize(0); i < len(val); i++ {
-		dst[pos+i] = val[i]
-	}
-	pos += len(val)
-	putBE32(dst, crcOff, CRC32(dst[crcStart:pos]))
+	putBE32(dst, rsLenOff, u32(pos-rsStart))
 	return finishFrame(dst, pos)
 }

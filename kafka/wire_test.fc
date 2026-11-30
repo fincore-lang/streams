@@ -5,9 +5,24 @@ import (
 	"std/strings"
 )
 
-func TestKafkaCRC32AndWireFrames(t *testing.T) {
-	// Official IEEE 802.3 CRC32 check vector: "123456789" -> 0xCBF43926
-	t.AssertEqUint(u64(CRC32(strView("123456789"))), 0xcbf43926, "IEEE CRC32 standard vector")
+func TestKafkaCRC32CAndWireV2Frames(t *testing.T) {
+	// Official Castagnoli CRC-32C check vector: "123456789" -> 0xE3069283
+	t.AssertEqUint(u64(CRC32C(strView("123456789"))), 0xe3069283, "Castagnoli CRC-32C standard vector")
+
+	// Zigzag varint round-trip checks
+	var vb [16]byte
+	p1 := putVarint(vb[:], 0, 0)
+	t.Assert(p1 == 1 && vb[0] == 0x00, "varint(0)")
+	p2 := putVarint(vb[:], 0, -1)
+	t.Assert(p2 == 1 && vb[0] == 0x01, "varint(-1)")
+	p3 := putVarint(vb[:], 0, 1)
+	t.Assert(p3 == 1 && vb[0] == 0x02, "varint(1)")
+	p4 := putVarint(vb[:], 0, 300)
+	v4, end4, ok4 := getVarint(vb[:p4], 0, p4)
+	t.Assert(ok4 && end4 == p4 && v4 == 300, "varint(300) round-trip")
+	p5 := putVarint(vb[:], 0, -300)
+	v5, end5, ok5 := getVarint(vb[:p5], 0, p5)
+	t.Assert(ok5 && end5 == p5 && v5 == -300, "varint(-300) round-trip")
 
 	// ApiVersions & Metadata frames
 	var buf [512]byte
@@ -16,30 +31,32 @@ func TestKafkaCRC32AndWireFrames(t *testing.T) {
 	mn := EncodeMetadataReq(buf[:], 2, "finc-streams", "transfers")
 	t.Assert(mn > 20 && getBE32(buf[:], 0) == u32(mn-4), "Metadata framing valid")
 
-	// Produce request + response round-trip
+	// Produce v3 (RecordBatch magic=2) request + response round-trip
 	pn := EncodeProduceReq(buf[:], 7, "finc-streams", "fraud-alerts", 0, strView("acc20"), strView("{\"alert\":20,\"w\":1}"))
-	t.Assert(pn > 40 && getBE32(buf[:], 0) == u32(pn-4), "Produce request framed")
+	t.Assert(pn > 80 && getBE32(buf[:], 0) == u32(pn-4), "Produce v3 request framed")
+	t.AssertEqUint(u64(getBE16(buf[:], 6)), 3, "Produce API version == 3")
 
 	var presp [256]byte
 	prn := EncodeProduceRespFrame(presp[:], 7, "fraud-alerts", 0, 0, 42)
 	res, okP := ParseProduceResp(presp[4:prn])
-	t.Assert(okP && res.CorrID == 7 && res.ErrorCode == 0 && res.BaseOffset == 42, "Produce response decoded")
+	t.Assert(okP && res.CorrID == 7 && res.ErrorCode == 0 && res.BaseOffset == 42, "Produce v3 response decoded")
 
-	// Fetch request + response with CRC32 validation
+	// Fetch v4 (RecordBatch magic=2 + CRC32C) request + response round-trip
 	fn := EncodeFetchReq(buf[:], 8, "finc-streams", "transfers", 0, 10, 250, 32768)
-	t.Assert(fn > 40 && getBE32(buf[:], 0) == u32(fn-4), "Fetch request framed")
+	t.Assert(fn > 45 && getBE32(buf[:], 0) == u32(fn-4), "Fetch v4 request framed")
+	t.AssertEqUint(u64(getBE16(buf[:], 6)), 4, "Fetch API version == 4")
 
 	var fresp [512]byte
 	frn := EncodeFetchRespFrame(fresp[:], 8, "transfers", 0, 11, 10, strView("k10"), strView("{\"kind\":\"transfer\",\"from\":10,\"to\":20}"))
 	var batch FetchBatch
 	okF := ParseFetchResp(fresp[4:frn], &batch)
-	t.Assert(okF && batch.CorrID == 8 && batch.Count == 1 && batch.NextOffset == 11, "Fetch response decoded")
+	t.Assert(okF && batch.CorrID == 8 && batch.Count == 1 && batch.NextOffset == 11, "Fetch v4 response decoded")
 	rec := batch.Recs[0]
 	t.AssertEqInt(rec.Offset, 10, "record offset == 10")
 	t.Assert(strings.EqualStr(fresp[4+usize(rec.KeyOff):4+usize(rec.KeyOff+rec.KeyLen)], "k10"), "record key matches")
 	t.Assert(strings.EqualStr(fresp[4+usize(rec.ValOff):4+usize(rec.ValOff+rec.ValLen)], "{\"kind\":\"transfer\",\"from\":10,\"to\":20}"), "record value matches")
 
-	// Corrupt 1 byte inside message payload -> CRC32 must reject!
+	// Corrupt 1 byte inside RecordBatch v2 payload -> CRC32C must reject!
 	fresp[frn-2] ^= 0xff
-	t.Assert(!ParseFetchResp(fresp[4:frn], &batch), "corrupted Kafka message CRC32 rejected")
+	t.Assert(!ParseFetchResp(fresp[4:frn], &batch), "corrupted RecordBatch v2 CRC32C rejected")
 }

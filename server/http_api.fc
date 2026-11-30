@@ -1,5 +1,6 @@
 // Package server exposes the live DBSP Streaming Datalog engine over a zero-GC
-// HTTP/1.1 API (`POST /events`, `GET /views`, `GET /health`).
+// HTTP/1.1 API (`GET /` live dashboard, `POST /events`, `GET /views`, `GET /health`),
+// optionally bridged bidirectionally to Kafka / Redpanda over pure binary wire TCP.
 package server with Net, Stdio, Syscall, Div, Unsafe
 
 import (
@@ -9,10 +10,11 @@ import (
 	"github.com/rosenk/finc-streams/wal"
 )
 
+const uiHTML = embedBytes("ui.html")
+
 var (
-	reqBuf  [8192]byte
-	respBuf [32768]byte
-	jb      json.Builder[16384]
+	reqBuf  [16384]byte
+	jb      json.Builder[32768]
 	evDelta topology.StepDelta
 )
 
@@ -27,15 +29,73 @@ func writeAll(conn *Conn, data const []byte) error with Div {
 	return nil
 }
 
-func sendJSON(conn *Conn, status string, body const []byte) error with Div {
+func sendResp(conn *Conn, status string, contentType string, body const []byte) error with Div {
 	var hdr [256]byte
-	hn := formatTo(hdr[:], "HTTP/1.1 %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
-		status, u64(len(body)))
+	hn := formatTo(hdr[:], "HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+		status, contentType, u64(len(body)))
 	writeAll(conn, hdr[:hn])?
 	return writeAll(conn, body)
 }
 
-func buildViewsJSON(pipe const *topology.FraudPipeline, w const *wal.EventWAL) const []byte {
+func sendJSON(conn *Conn, status string, body const []byte) error with Div {
+	return sendResp(conn, status, "application/json", body)
+}
+
+func parseContentLength(hdr const []byte) usize {
+	pos := usize(0)
+	found := false
+	if idx, ok := strings.Index(hdr, strView("Content-Length:")); ok {
+		pos = idx + 15
+		found = true
+	} else if idx2, ok2 := strings.Index(hdr, strView("content-length:")); ok2 {
+		pos = idx2 + 15
+		found = true
+	}
+	if !found {
+		return 0
+	}
+	val := usize(0)
+	started := false
+	for i := pos; i < len(hdr); i++ {
+		c := hdr[i]
+		if c >= '0' && c <= '9' {
+			val = val*10 + usize(c-'0')
+			started = true
+		} else if started || (c != ' ' && c != '\t') {
+			break
+		}
+	}
+	return val
+}
+
+func readHTTPRequest(conn *Conn, buf []byte) usize with Div {
+	total := usize(0)
+	hdrEnd := usize(0)
+	haveHdr := false
+	contentLen := usize(0)
+	for total < len(buf) {
+		n, err := (*conn).Read(buf[total:])
+		if err != nil || n == 0 {
+			break
+		}
+		total += n
+		if !haveHdr {
+			if idx, found := strings.Index(buf[:total], strView("\r\n\r\n")); found {
+				haveHdr = true
+				hdrEnd = idx + 4
+				contentLen = parseContentLength(buf[:idx])
+			}
+		}
+		if haveHdr {
+			if total >= hdrEnd+contentLen {
+				break
+			}
+		}
+	}
+	return total
+}
+
+func buildViewsJSON(pipe const *topology.FraudPipeline, w const *wal.EventWAL, bridge const *KafkaBridge) const []byte {
 	jb.Reset()
 	jb.BeginObject()
 	jb.FieldUint("events_applied", pipe.EventsApplied)
@@ -45,6 +105,15 @@ func buildViewsJSON(pipe const *topology.FraudPipeline, w const *wal.EventWAL) c
 	jb.FieldUint("wal_fsyncs", w.FsyncCount)
 	jb.FieldUint("alerts_raised_total", pipe.AlertsRaised)
 	jb.FieldUint("alerts_cleared_total", pipe.AlertsCleared)
+	if bridge.Enabled {
+		jb.FieldStr("kafka_broker", bridge.Broker)
+		jb.FieldUint("kafka_offset", u64(bridge.Offset))
+		jb.FieldBool("kafka_connected", bridge.Connected)
+	} else {
+		jb.FieldStr("kafka_broker", "")
+		jb.FieldUint("kafka_offset", 0)
+		jb.FieldBool("kafka_connected", false)
+	}
 
 	jb.BeginArrayField("active_alerts")
 	for i := usize(0); i < pipe.ActiveAlerts.State.Count; i++ {
@@ -62,6 +131,27 @@ func buildViewsJSON(pipe const *topology.FraudPipeline, w const *wal.EventWAL) c
 	}
 	jb.EndArray()
 
+	jb.BeginArrayField("whitelisted")
+	for i := usize(0); i < pipe.AntiWhite.B.State.Count; i++ {
+		if pipe.AntiWhite.B.State.Entries[i].Weight > 0 {
+			jb.ElemUint(pipe.AntiWhite.B.State.Entries[i].Key)
+		}
+	}
+	jb.EndArray()
+
+	jb.BeginArrayField("active_edges")
+	for i := usize(0); i < pipe.Window.Count; i++ {
+		e := pipe.Window.Evs[i]
+		if e.Active {
+			jb.BeginObject()
+			jb.FieldUint("from", e.A)
+			jb.FieldUint("to", e.B)
+			jb.FieldUint("ts_ms", e.TsMs)
+			jb.EndObject()
+		}
+	}
+	jb.EndArray()
+
 	jb.BeginArrayField("window_volume")
 	for i := usize(0); i < pipe.WindowVolume.State.Count; i++ {
 		e := pipe.WindowVolume.State.Entries[i]
@@ -74,54 +164,52 @@ func buildViewsJSON(pipe const *topology.FraudPipeline, w const *wal.EventWAL) c
 	}
 	jb.EndArray()
 
+	jb.BeginArrayField("recent_deltas")
+	for i := usize(0); i < deltaLogCount; i++ {
+		d := deltaLog[i]
+		jb.BeginObject()
+		jb.FieldUint("seq", d.Seq)
+		jb.FieldUint("account", d.Account)
+		jb.FieldInt("weight", d.Weight)
+		jb.FieldUint("watermark_ms", d.WatermarkMs)
+		jb.EndObject()
+	}
+	jb.EndArray()
+
 	jb.EndObject()
 	return jb.Bytes()
 }
 
-func handlePostEvent(sys Syscall, walPath string, pipe *topology.FraudPipeline, w *wal.EventWAL, body const []byte) (const []byte, bool) with Unsafe {
-	kindStr, okK := json.GetString(body, "kind")
-	if !okK {
-		return strView("{\"error\":\"missing kind (transfer|sanction|whitelist|watermark)\"}\n"), false
-	}
-	var ev topology.Event
-	if strings.EqualStr(kindStr, "transfer") {
-		ev.Kind = topology.EvTransfer
-	} else if strings.EqualStr(kindStr, "sanction") {
-		ev.Kind = topology.EvSanction
-	} else if strings.EqualStr(kindStr, "whitelist") {
-		ev.Kind = topology.EvWhitelist
-	} else if strings.EqualStr(kindStr, "watermark") {
-		ev.Kind = topology.EvWatermark
-	} else {
-		return strView("{\"error\":\"unknown kind\"}\n"), false
-	}
-	if ts, ok := json.GetUint(body, "ts_ms"); ok {
-		ev.TsMs = ts
-	}
-	if fr, ok := json.GetUint(body, "from"); ok {
-		ev.From = fr
-	} else if acc, ok2 := json.GetUint(body, "account"); ok2 {
-		ev.From = acc
-	}
-	if to, ok := json.GetUint(body, "to"); ok {
-		ev.To = to
-	}
-	if amt, ok := json.GetInt(body, "amount"); ok {
-		ev.Amount = amt
-	} else if wt, ok2 := json.GetInt(body, "weight"); ok2 {
-		ev.Amount = wt
+func handlePostEvent(net Net, sys Syscall, walPath string, pipe *topology.FraudPipeline, w *wal.EventWAL, bridge *KafkaBridge, body const []byte) (const []byte, bool) with Div, Unsafe {
+	ev, ok := parseEventJSON(body)
+	if !ok {
+		return strView("{\"error\":\"invalid event JSON (need kind: transfer|sanction|whitelist|watermark)\"}\n"), false
 	}
 
-	if err := w.AppendSync(sys, walPath, ev); err != nil {
-		return strView("{\"error\":\"wal append failed\"}\n"), false
+	if bridge.Enabled {
+		kindKey, _ := json.GetString(body, "kind")
+		if err := bridge.ProduceInput(net, kindKey, body); err != nil {
+			return strView("{\"error\":\"kafka broker produce failed\"}\n"), false
+		}
+		if _, err := bridge.DrainOnce(net, sys, walPath, pipe, w, 100, &evDelta); err != nil {
+			return strView("{\"error\":\"kafka broker drain failed\"}\n"), false
+		}
+	} else {
+		if err := w.AppendSync(sys, walPath, ev); err != nil {
+			return strView("{\"error\":\"wal append failed\"}\n"), false
+		}
+		pipe.Apply(ev, &evDelta)
+		recordStepDeltas(u64(w.Journal.HeadSeq), pipe.Window.Watermark, &evDelta)
 	}
-	pipe.Apply(ev, &evDelta)
 
 	jb.Reset()
 	jb.BeginObject()
 	jb.FieldBool("ok", true)
 	jb.FieldUint("wal_seq", u64(w.Journal.HeadSeq))
 	jb.FieldUint("expired_transfers", u64(evDelta.ExpiredTransfers))
+	if bridge.Enabled {
+		jb.FieldUint("kafka_offset", u64(bridge.Offset))
+	}
 	jb.BeginArrayField("delta_alerts")
 	for i := usize(0); i < evDelta.AlertDeltas.Count; i++ {
 		e := evDelta.AlertDeltas.Entries[i]
@@ -135,14 +223,21 @@ func handlePostEvent(sys Syscall, walPath string, pipe *topology.FraudPipeline, 
 	return jb.Bytes(), true
 }
 
-// Serve runs the single-binary HTTP/1.1 DBSP streaming server on `addr` (e.g. "127.0.0.1:8080").
-func Serve(io Stdio, net Net, sys Syscall, addr string, walPath string, pipe *topology.FraudPipeline, w *wal.EventWAL) error with Div, Unsafe {
+// Serve runs the single-binary HTTP/1.1 DBSP streaming server + embedded Web UI
+// on `addr` (e.g. "0.0.0.0:8080"), optionally bridged to a live Kafka/Redpanda broker.
+func Serve(io Stdio, net Net, sys Syscall, addr string, walPath string, pipe *topology.FraudPipeline, w *wal.EventWAL, bridge *KafkaBridge) error with Div, Unsafe {
 	ln := net.ListenTCP(addr)?
 	defer ln.Close()
 
-	var msg [256]byte
-	mn := formatTo(msg[:], "finc-streams listening on http://%s (wal=%s, recovered=%d, window=%dms)\n",
-		addr, walPath, u64(w.Journal.Count), pipe.WindowMs)
+	var msg [320]byte
+	var mn usize = 0
+	if bridge.Enabled {
+		mn = formatTo(msg[:], "finc-streams listening on http://%s (kafka=%s in=%s out=%s wal=%s recovered=%d)\n",
+			addr, bridge.Broker, bridge.InTopic, bridge.OutTopic, walPath, u64(w.Journal.Count))
+	} else {
+		mn = formatTo(msg[:], "finc-streams listening on http://%s (standalone wal=%s recovered=%d window=%dms)\n",
+			addr, walPath, u64(w.Journal.Count), pipe.WindowMs)
+	}
 	_ = io.WriteStdout(msg[:mn])
 
 	for {
@@ -150,11 +245,16 @@ func Serve(io Stdio, net Net, sys Syscall, addr string, walPath string, pipe *to
 		if aerr != nil {
 			continue
 		}
-		rn, rerr := conn.Read(reqBuf[:])
-		if rerr == nil && rn > 0 {
+		rn := readHTTPRequest(&conn, reqBuf[:])
+		if rn > 0 {
 			req := reqBuf[:rn]
-			if strings.HasPrefix(req, strView("GET /views")) {
-				_ = sendJSON(&conn, "200 OK", buildViewsJSON(pipe, w))
+			if strings.HasPrefix(req, strView("GET / ")) || strings.HasPrefix(req, strView("GET /index.html")) {
+				_ = sendResp(&conn, "200 OK", "text/html; charset=utf-8", uiHTML)
+			} else if strings.HasPrefix(req, strView("GET /views")) {
+				if bridge.Enabled {
+					_, _ = bridge.DrainOnce(net, sys, walPath, pipe, w, 5, &evDelta)
+				}
+				_ = sendJSON(&conn, "200 OK", buildViewsJSON(pipe, w, bridge))
 			} else if strings.HasPrefix(req, strView("GET /health")) {
 				_ = sendJSON(&conn, "200 OK", strView("{\"ok\":true,\"engine\":\"finc-streams-dbsp\"}\n"))
 			} else if strings.HasPrefix(req, strView("POST /events")) {
@@ -162,14 +262,14 @@ func Serve(io Stdio, net Net, sys Syscall, addr string, walPath string, pipe *to
 				if idx, found := strings.Index(req, strView("\r\n\r\n")); found {
 					body = req[idx+4:]
 				}
-				out, ok := handlePostEvent(sys, walPath, pipe, w, body)
+				out, ok := handlePostEvent(net, sys, walPath, pipe, w, bridge, body)
 				if ok {
 					_ = sendJSON(&conn, "200 OK", out)
 				} else {
 					_ = sendJSON(&conn, "400 Bad Request", out)
 				}
 			} else {
-				_ = sendJSON(&conn, "404 Not Found", strView("{\"error\":\"use GET /views, GET /health, or POST /events\"}\n"))
+				_ = sendJSON(&conn, "404 Not Found", strView("{\"error\":\"use GET /, GET /views, GET /health, or POST /events\"}\n"))
 			}
 		}
 		_ = conn.Close()

@@ -1,0 +1,330 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>finc-streams — Live DBSP Streaming Datalog</title>
+<style>
+  :root {
+    --bg:#0b0f17; --card:#121826; --border:#1f2a3d; --fg:#e6edf7; --muted:#8b9bb4;
+    --cyan:#38bdf8; --green:#22c55e; --amber:#f59e0b; --red:#ef4444; --purple:#a78bfa;
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:ui-sans-serif,system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--fg); }
+  header { display:flex; justify-content:space-between; align-items:center; padding:14px 22px; border-bottom:1px solid var(--border); background:#0e1420; flex-wrap:wrap; gap:10px; }
+  .brand { font-weight:800; font-size:17px; letter-spacing:.3px; color:var(--cyan); }
+  .sub { font-size:12px; color:var(--muted); margin-left:10px; font-weight:400; }
+  .pills { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+  .pill { font-size:11px; padding:4px 9px; border-radius:999px; border:1px solid var(--border); background:var(--card); color:var(--muted); font-family:ui-monospace,monospace; }
+  .pill.ok { border-color:#1d6b42; color:var(--green); }
+  .pill.kafka { border-color:#4c3282; color:var(--purple); }
+  main { max-width:1320px; margin:0 auto; padding:18px; display:grid; grid-template-columns:360px 1fr; gap:16px; }
+  @media (max-width:960px) { main { grid-template-columns:1fr; } }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:14px 16px; margin-bottom:14px; }
+  .sec { font-size:11px; font-weight:700; letter-spacing:.8px; color:var(--muted); text-transform:uppercase; margin:0 0 10px 0; display:flex; justify-content:space-between; align-items:center; }
+  .kpis { display:grid; grid-template-columns:repeat(4,1fr); gap:10px; margin-bottom:14px; }
+  @media (max-width:720px) { .kpis { grid-template-columns:repeat(2,1fr); } }
+  .kpi { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:12px; }
+  .kpi .v { font-size:22px; font-weight:800; font-family:ui-monospace,monospace; }
+  .kpi .l { font-size:11px; color:var(--muted); margin-top:2px; }
+  label { display:block; font-size:11px; color:var(--muted); margin:8px 0 4px; }
+  input, select { width:100%; background:#0b0f17; border:1px solid var(--border); color:var(--fg); padding:7px 9px; border-radius:6px; font-family:ui-monospace,monospace; font-size:13px; }
+  .row2 { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+  button { cursor:pointer; border:1px solid var(--border); background:#182235; color:var(--fg); padding:8px 11px; border-radius:7px; font-weight:600; font-size:12px; transition:.12s; }
+  button:hover { border-color:var(--cyan); background:#1d2a42; }
+  button.primary { background:#0284c7; border-color:#38bdf8; color:#fff; width:100%; margin-top:12px; }
+  button.primary:hover { background:#0369a1; }
+  .presets { display:flex; flex-direction:column; gap:7px; }
+  .preset { text-align:left; display:flex; justify-content:space-between; align-items:center; }
+  .preset small { color:var(--muted); font-weight:400; font-size:11px; }
+  .rules { font-family:ui-monospace,monospace; font-size:11.5px; line-height:1.55; color:#9bd5ff; background:#090d14; padding:10px; border-radius:6px; border:1px solid var(--border); overflow-x:auto; }
+  .tags { display:flex; flex-wrap:wrap; gap:6px; min-height:26px; }
+  .tag { font-family:ui-monospace,monospace; font-size:12px; padding:4px 9px; border-radius:6px; font-weight:700; }
+  .tag.alert { background:#3a1219; color:#fca5a5; border:1px solid #991b1b; }
+  .tag.taint { background:#33240d; color:#fcd34d; border:1px solid #92400e; }
+  .tag.white { background:#0e2e1d; color:#86efac; border:1px solid #166534; }
+  .feed { font-family:ui-monospace,monospace; font-size:12px; max-height:220px; overflow-y:auto; display:flex; flex-direction:column; gap:5px; }
+  .feedItem { display:flex; justify-content:space-between; padding:6px 9px; border-radius:6px; background:#0b0f17; border:1px solid var(--border); }
+  .feedItem.plus { border-left:3px solid var(--red); }
+  .feedItem.minus { border-left:3px solid var(--green); }
+  .volRow { display:flex; align-items:center; gap:10px; font-family:ui-monospace,monospace; font-size:12px; margin-bottom:6px; }
+  .bar { flex:1; height:8px; background:#0b0f17; border-radius:4px; overflow:hidden; border:1px solid var(--border); }
+  .bar > div { height:100%; background:var(--cyan); }
+  svg { width:100%; height:240px; background:#090d14; border-radius:8px; border:1px solid var(--border); display:block; }
+  .toast { font-size:11px; color:var(--cyan); min-height:16px; margin-top:6px; font-family:ui-monospace,monospace; }
+  a { color:var(--purple); text-decoration:none; }
+  a:hover { text-decoration:underline; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <span class="brand">finc-streams</span>
+    <span class="sub">Zero-GC DBSP Streaming Datalog · O_APPEND+fdatasync WAL · Pure Kafka Wire</span>
+  </div>
+  <div class="pills">
+    <span class="pill ok" id="pStatus">LIVE</span>
+    <span class="pill kafka" id="pKafka">standalone</span>
+    <span class="pill" id="pWal">WAL: 0 entries</span>
+    <span class="pill" id="pWm">WM: 0 ms</span>
+    <a class="pill kafka" id="consoleLink" href="http://localhost:8081" target="_blank" style="display:none">Redpanda Console ↗</a>
+  </div>
+</header>
+
+<main>
+  <section>
+    <div class="card">
+      <div class="sec">1-Click Scenarios</div>
+      <div class="presets">
+        <button class="preset" onclick="runFraudRing()"><span>1. Inject Fraud Ring (10→20→30)</span><small>+1 alerts</small></button>
+        <button class="preset" onclick="runWhitelist20()"><span>2. Whitelist Account 20</span><small>-1 retraction</small></button>
+        <button class="preset" onclick="runExpireWindow()"><span>3. Advance Watermark (+5m)</span><small>window expire</small></button>
+        <button class="preset" onclick="runBurst()"><span>4. Burst 10 Random Transfers</span><small>live graph</small></button>
+      </div>
+      <div class="toast" id="toast"></div>
+    </div>
+
+    <div class="card">
+      <div class="sec">Send Custom Event</div>
+      <label>Event Kind</label>
+      <select id="evKind" onchange="syncForm()">
+        <option value="transfer">transfer (From → To, Amount)</option>
+        <option value="sanction">sanction (Account, Weight +1 / -1)</option>
+        <option value="whitelist">whitelist (Account, Weight +1 / -1)</option>
+        <option value="watermark">watermark (Advance Event-Time)</option>
+      </select>
+      <div class="row2" id="rowFromTo">
+        <div><label id="lblFrom">From Account</label><input id="evFrom" type="number" value="10"></div>
+        <div id="colTo"><label>To Account</label><input id="evTo" type="number" value="20"></div>
+      </div>
+      <div class="row2">
+        <div id="colAmt"><label id="lblAmt">Amount / Weight</label><input id="evAmt" type="number" value="500"></div>
+        <div id="colTs"><label>Timestamp (ms)</label><input id="evTs" type="number" value="1000"></div>
+      </div>
+      <button class="primary" onclick="sendCustom()">Publish Event</button>
+    </div>
+
+    <div class="card">
+      <div class="sec">Compiled Pure Datalog Rules</div>
+      <div class="rules">transfer(From, To) &lt;- SlidingWindow(5m)
+tainted(X)         :- sanctioned(X)
+tainted(Y)         :- tainted(X), transfer(X, Y)
+alert(Acc)         :- tainted(Acc), !whitelisted(Acc)
+volume(Acc)        =  Σ incoming transfers in window</div>
+    </div>
+  </section>
+
+  <section>
+    <div class="kpis">
+      <div class="kpi"><div class="v" style="color:var(--red)" id="kAlerts">0</div><div class="l">Active Fraud Alerts</div></div>
+      <div class="kpi"><div class="v" style="color:var(--amber)" id="kTainted">0</div><div class="l">Tainted Accounts (Graph)</div></div>
+      <div class="kpi"><div class="v" style="color:var(--cyan)" id="kEvents">0</div><div class="l">Events Applied</div></div>
+      <div class="kpi"><div class="v" style="color:var(--green)" id="kDelta">0 / 0</div><div class="l">Raised (+1) / Cleared (-1)</div></div>
+    </div>
+
+    <div class="card">
+      <div class="sec"><span>Live Transfer Graph (Windowed)</span><span style="font-weight:400;text-transform:none">Red = Alert · Amber = Tainted · Green = Whitelisted</span></div>
+      <svg id="graphSvg" viewBox="0 0 820 240"></svg>
+    </div>
+
+    <div class="row2">
+      <div class="card">
+        <div class="sec">Materialized Views</div>
+        <div style="font-size:11px;color:var(--muted);margin-bottom:4px">active_alerts (tainted ∧ ¬whitelisted)</div>
+        <div class="tags" id="vAlerts"></div>
+        <div style="font-size:11px;color:var(--muted);margin:10px 0 4px">tainted (recursive reachability)</div>
+        <div class="tags" id="vTainted"></div>
+        <div style="font-size:11px;color:var(--muted);margin:10px 0 4px">whitelisted (negation set)</div>
+        <div class="tags" id="vWhite"></div>
+      </div>
+
+      <div class="card">
+        <div class="sec">Windowed Incoming Volume (Z-Set Sum)</div>
+        <div id="vVol" style="min-height:110px"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="sec"><span>Live Incremental Δalert Output Stream</span><span id="kOutTopic" style="font-weight:400"></span></div>
+      <div class="feed" id="vFeed"></div>
+    </div>
+  </section>
+</main>
+
+<script>
+let lastWm = 0;
+
+function syncForm() {
+  const k = document.getElementById('evKind').value;
+  document.getElementById('colTo').style.display = k === 'transfer' ? '' : 'none';
+  document.getElementById('rowFromTo').style.display = k === 'watermark' ? 'none' : '';
+  document.getElementById('colAmt').style.display = k === 'watermark' ? 'none' : '';
+  document.getElementById('lblFrom').textContent = k === 'transfer' ? 'From Account' : 'Account';
+  document.getElementById('lblAmt').textContent = k === 'transfer' ? 'Amount ($)' : 'Weight (+1 / -1)';
+  if (k === 'sanction' || k === 'whitelist') document.getElementById('evAmt').value = 1;
+  if (k === 'transfer' && Number(document.getElementById('evAmt').value) <= 1) document.getElementById('evAmt').value = 500;
+}
+
+async function postEvent(ev) {
+  const r = await fetch('/events', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(ev) });
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error || 'failed');
+  return j;
+}
+
+function setToast(msg) { document.getElementById('toast').textContent = msg; }
+
+async function sendCustom() {
+  const k = document.getElementById('evKind').value;
+  const ev = { kind: k, ts_ms: Number(document.getElementById('evTs').value) || (lastWm + 1000) };
+  if (k === 'transfer') {
+    ev.from = Number(document.getElementById('evFrom').value);
+    ev.to = Number(document.getElementById('evTo').value);
+    ev.amount = Number(document.getElementById('evAmt').value);
+  } else if (k === 'sanction' || k === 'whitelist') {
+    ev.account = Number(document.getElementById('evFrom').value);
+    ev.weight = Number(document.getElementById('evAmt').value);
+  }
+  try {
+    const res = await postEvent(ev);
+    document.getElementById('evTs').value = Math.max(ev.ts_ms, lastWm) + 1000;
+    setToast(`✓ ${k} committed (wal #${res.wal_seq}, Δalerts=${(res.delta_alerts||[]).length})`);
+    await refresh();
+  } catch (e) { setToast('error: ' + e.message); }
+}
+
+async function runFraudRing() {
+  const base = Math.max(lastWm + 1000, 1000);
+  await postEvent({ kind:'sanction', ts_ms:base, account:10, weight:1 });
+  await postEvent({ kind:'whitelist', ts_ms:base, account:10, weight:1 });
+  await postEvent({ kind:'transfer', ts_ms:base, from:10, to:20, amount:500 });
+  await postEvent({ kind:'transfer', ts_ms:base+1000, from:20, to:30, amount:450 });
+  await postEvent({ kind:'transfer', ts_ms:base+2000, from:30, to:40, amount:400 });
+  document.getElementById('evTs').value = base + 3000;
+  setToast('✓ Fraud ring 10→20→30→40 injected (accounts 20,30,40 alerted)');
+  await refresh();
+}
+
+async function runWhitelist20() {
+  await postEvent({ kind:'whitelist', ts_ms:lastWm+500, account:20, weight:1 });
+  setToast('✓ Whitelisted 20 → Δalert(20, -1) emitted, 30 & 40 remain tainted');
+  await refresh();
+}
+
+async function runExpireWindow() {
+  const nextWm = lastWm + 305000;
+  const res = await postEvent({ kind:'watermark', ts_ms:nextWm });
+  document.getElementById('evTs').value = nextWm + 1000;
+  setToast(`✓ Watermark → ${nextWm}ms · expired ${res.expired_transfers} transfers · retracted ${(res.delta_alerts||[]).length} alerts`);
+  await refresh();
+}
+
+async function runBurst() {
+  let t = Math.max(lastWm + 1000, 1000);
+  const accs = [10, 20, 30, 40, 50, 60, 70, 80];
+  for (let i = 0; i < 10; i++) {
+    const a = accs[Math.floor(Math.random()*accs.length)];
+    let b = accs[Math.floor(Math.random()*accs.length)];
+    if (b === a) b = accs[(accs.indexOf(a)+1)%accs.length];
+    const amt = (Math.floor(Math.random()*9)+1) * 100;
+    await postEvent({ kind:'transfer', ts_ms:t, from:a, to:b, amount:amt });
+    t += 500;
+  }
+  document.getElementById('evTs').value = t + 1000;
+  setToast('✓ Published 10 random transfers');
+  await refresh();
+}
+
+function renderGraph(v) {
+  const svg = document.getElementById('graphSvg');
+  const alertSet = new Set(v.active_alerts || []);
+  const taintSet = new Set(v.tainted || []);
+  const whiteSet = new Set(v.whitelisted || []);
+  const edges = v.active_edges || [];
+  const nodeSet = new Set([...alertSet, ...taintSet, ...whiteSet]);
+  for (const e of edges) { nodeSet.add(e.from); nodeSet.add(e.to); }
+  const nodes = Array.from(nodeSet).sort((a,b)=>a-b);
+  if (nodes.length === 0) {
+    svg.innerHTML = `<text x="410" y="125" text-anchor="middle" fill="#64748b" font-size="13" font-family="ui-monospace,monospace">No active accounts yet — click "1. Inject Fraud Ring" on the left!</text>`;
+    return;
+  }
+  const pos = new Map();
+  const cx = 410, cy = 120, rx = Math.min(330, 85 + nodes.length*28), ry = 82;
+  nodes.forEach((id, i) => {
+    const ang = (Math.PI * 2 * i) / nodes.length - Math.PI / 2;
+    const x = nodes.length === 1 ? cx : cx + rx * Math.cos(ang);
+    const y = nodes.length === 1 ? cy : cy + ry * Math.sin(ang);
+    pos.set(id, {x, y});
+  });
+  let s = `<defs><marker id="arr" viewBox="0 0 10 10" refX="26" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#475569"/></marker>
+    <marker id="arrRed" viewBox="0 0 10 10" refX="26" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#ef4444"/></marker></defs>`;
+  for (const e of edges) {
+    const p1 = pos.get(e.from), p2 = pos.get(e.to);
+    if (!p1 || !p2) continue;
+    const hot = taintSet.has(e.from) && taintSet.has(e.to);
+    s += `<line x1="${p1.x}" y1="${p1.y}" x2="${p2.x}" y2="${p2.y}" stroke="${hot?'#ef4444':'#475569'}" stroke-width="${hot?2.4:1.5}" marker-end="url(#${hot?'arrRed':'arr'})"/>`;
+  }
+  for (const id of nodes) {
+    const p = pos.get(id);
+    let fill = '#1e293b', stroke = '#38bdf8';
+    if (alertSet.has(id)) { fill = '#7f1d1d'; stroke = '#ef4444'; }
+    else if (whiteSet.has(id)) { fill = '#14532d'; stroke = '#22c55e'; }
+    else if (taintSet.has(id)) { fill = '#78350f'; stroke = '#f59e0b'; }
+    s += `<g><circle cx="${p.x}" cy="${p.y}" r="19" fill="${fill}" stroke="${stroke}" stroke-width="2.5"/>
+      <text x="${p.x}" y="${p.y+4}" text-anchor="middle" fill="#fff" font-size="12" font-weight="700" font-family="ui-monospace,monospace">${id}</text></g>`;
+  }
+  svg.innerHTML = s;
+}
+
+async function refresh() {
+  try {
+    const r = await fetch('/views');
+    const v = await r.json();
+    lastWm = v.watermark_ms || 0;
+    document.getElementById('pStatus').textContent = 'LIVE · OK';
+    document.getElementById('pWal').textContent = `WAL: ${v.wal_entries} entries (${v.wal_fsyncs} fsyncs)`;
+    document.getElementById('pWm').textContent = `WM: ${v.watermark_ms} ms`;
+    if (v.kafka_broker) {
+      document.getElementById('pKafka').textContent = `Kafka: ${v.kafka_broker} (off=${v.kafka_offset})`;
+      document.getElementById('consoleLink').style.display = '';
+      document.getElementById('kOutTopic').textContent = `→ Kafka topic: fraud-alerts`;
+    } else {
+      document.getElementById('pKafka').textContent = 'Mode: Standalone WAL';
+    }
+    document.getElementById('kAlerts').textContent = (v.active_alerts||[]).length;
+    document.getElementById('kTainted').textContent = (v.tainted||[]).length;
+    document.getElementById('kEvents').textContent = v.events_applied;
+    document.getElementById('kDelta').textContent = `+${v.alerts_raised_total} / -${v.alerts_cleared_total}`;
+
+    const mkTags = (arr, cls) => (arr && arr.length) ? arr.map(x => `<span class="tag ${cls}">acc #${x}</span>`).join('') : `<span style="color:var(--muted);font-size:12px">none</span>`;
+    document.getElementById('vAlerts').innerHTML = mkTags(v.active_alerts, 'alert');
+    document.getElementById('vTainted').innerHTML = mkTags(v.tainted, 'taint');
+    document.getElementById('vWhite').innerHTML = mkTags(v.whitelisted, 'white');
+
+    const vols = (v.window_volume || []).sort((a,b) => b.amount - a.amount);
+    const maxV = vols.length ? Math.max(1, vols[0].amount) : 1;
+    document.getElementById('vVol').innerHTML = vols.length ? vols.map(x => `
+      <div class="volRow"><span style="width:60px">acc #${x.account}</span>
+      <div class="bar"><div style="width:${(x.amount/maxV*100).toFixed(1)}%"></div></div>
+      <span style="width:72px;text-align:right">$${x.amount}</span></div>`).join('')
+      : `<span style="color:var(--muted);font-size:12px">No active transfer volume in window</span>`;
+
+    const feed = (v.recent_deltas || []).slice().reverse();
+    document.getElementById('vFeed').innerHTML = feed.length ? feed.map(d => `
+      <div class="feedItem ${d.weight > 0 ? 'plus' : 'minus'}">
+        <span><strong>${d.weight > 0 ? '+1 ALERT' : '-1 RETRACTED'}</strong> · account #${d.account}</span>
+        <span style="color:var(--muted)">wal #${d.seq} · wm ${d.watermark_ms}ms</span>
+      </div>`).join('') : `<span style="color:var(--muted)">No Δalert events emitted yet</span>`;
+
+    renderGraph(v);
+  } catch (e) {
+    document.getElementById('pStatus').textContent = 'DISCONNECTED';
+  }
+}
+
+syncForm();
+refresh();
+setInterval(refresh, 750);
+</script>
+</body>
+</html>

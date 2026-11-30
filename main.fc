@@ -108,6 +108,7 @@ func main(io Stdio, env Env, fs FS, net Net, sys Syscall, clock Clock) error wit
 	outTopic := "fraud-alerts"
 	selfTest := false
 	benchMode := false
+	headless := false
 
 	argc := env.ArgsCount()
 	for i := usize(1); i < argc; i++ {
@@ -116,6 +117,8 @@ func main(io Stdio, env Env, fs FS, net Net, sys Syscall, clock Clock) error wit
 			selfTest = true
 		} else if strings.EqualStr(arg, "--bench") {
 			benchMode = true
+		} else if strings.EqualStr(arg, "--headless") {
+			headless = true
 		} else if len(arg) > 8 && strings.Equal(arg[:8], strView("--serve=")) {
 			addr = bytesToStr(arg[8:])
 		} else if len(arg) > 6 && strings.Equal(arg[:6], strView("--wal=")) {
@@ -139,8 +142,10 @@ func main(io Stdio, env Env, fs FS, net Net, sys Syscall, clock Clock) error wit
 	pipe.Init(300000) // 5-minute sliding window
 	evWal.Reset()
 	_, _ = evWal.RecoverAndReplay(fs, walPath, &pipe)
-	if len(kafkaBroker) > 0 {
+	if headless && len(kafkaBroker) > 0 {
 		return server.RunKafkaStream(io, net, sys, kafkaBroker, inTopic, outTopic, 0, walPath, &pipe, &evWal)
 	}
-	return server.Serve(io, net, sys, addr, walPath, &pipe, &evWal)
+	var bridge server.KafkaBridge
+	bridge.Init(kafkaBroker, inTopic, outTopic, 0, i64(evWal.Journal.Count))
+	return server.Serve(io, net, sys, addr, walPath, &pipe, &evWal, &bridge)
 }
