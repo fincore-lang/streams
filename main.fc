@@ -103,6 +103,9 @@ func runBench(io Stdio, clock Clock) error {
 func main(io Stdio, env Env, fs FS, net Net, sys Syscall, clock Clock) error with Div, Unsafe {
 	addr := "127.0.0.1:8080"
 	walPath := "finc-streams.wal"
+	kafkaBroker := ""
+	inTopic := "transfers"
+	outTopic := "fraud-alerts"
 	selfTest := false
 	benchMode := false
 
@@ -117,6 +120,12 @@ func main(io Stdio, env Env, fs FS, net Net, sys Syscall, clock Clock) error wit
 			addr = bytesToStr(arg[8:])
 		} else if len(arg) > 6 && strings.Equal(arg[:6], strView("--wal=")) {
 			walPath = bytesToStr(arg[6:])
+		} else if len(arg) > 8 && strings.Equal(arg[:8], strView("--kafka=")) {
+			kafkaBroker = bytesToStr(arg[8:])
+		} else if len(arg) > 11 && strings.Equal(arg[:11], strView("--in-topic=")) {
+			inTopic = bytesToStr(arg[11:])
+		} else if len(arg) > 12 && strings.Equal(arg[:12], strView("--out-topic=")) {
+			outTopic = bytesToStr(arg[12:])
 		}
 	}
 
@@ -130,5 +139,8 @@ func main(io Stdio, env Env, fs FS, net Net, sys Syscall, clock Clock) error wit
 	pipe.Init(300000) // 5-minute sliding window
 	evWal.Reset()
 	_, _ = evWal.RecoverAndReplay(fs, walPath, &pipe)
+	if len(kafkaBroker) > 0 {
+		return server.RunKafkaStream(io, net, sys, kafkaBroker, inTopic, outTopic, 0, walPath, &pipe, &evWal)
+	}
 	return server.Serve(io, net, sys, addr, walPath, &pipe, &evWal)
 }

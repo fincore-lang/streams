@@ -1,0 +1,45 @@
+package kafka
+
+import (
+	"std/testing"
+	"std/strings"
+)
+
+func TestKafkaCRC32AndWireFrames(t *testing.T) {
+	// Official IEEE 802.3 CRC32 check vector: "123456789" -> 0xCBF43926
+	t.AssertEqUint(u64(CRC32(strView("123456789"))), 0xcbf43926, "IEEE CRC32 standard vector")
+
+	// ApiVersions & Metadata frames
+	var buf [512]byte
+	an := EncodeApiVersionsReq(buf[:], 1, "finc-streams")
+	t.Assert(an > 12 && getBE32(buf[:], 0) == u32(an-4), "ApiVersions framing valid")
+	mn := EncodeMetadataReq(buf[:], 2, "finc-streams", "transfers")
+	t.Assert(mn > 20 && getBE32(buf[:], 0) == u32(mn-4), "Metadata framing valid")
+
+	// Produce request + response round-trip
+	pn := EncodeProduceReq(buf[:], 7, "finc-streams", "fraud-alerts", 0, strView("acc20"), strView("{\"alert\":20,\"w\":1}"))
+	t.Assert(pn > 40 && getBE32(buf[:], 0) == u32(pn-4), "Produce request framed")
+
+	var presp [256]byte
+	prn := EncodeProduceRespFrame(presp[:], 7, "fraud-alerts", 0, 0, 42)
+	res, okP := ParseProduceResp(presp[4:prn])
+	t.Assert(okP && res.CorrID == 7 && res.ErrorCode == 0 && res.BaseOffset == 42, "Produce response decoded")
+
+	// Fetch request + response with CRC32 validation
+	fn := EncodeFetchReq(buf[:], 8, "finc-streams", "transfers", 0, 10, 250, 32768)
+	t.Assert(fn > 40 && getBE32(buf[:], 0) == u32(fn-4), "Fetch request framed")
+
+	var fresp [512]byte
+	frn := EncodeFetchRespFrame(fresp[:], 8, "transfers", 0, 11, 10, strView("k10"), strView("{\"kind\":\"transfer\",\"from\":10,\"to\":20}"))
+	var batch FetchBatch
+	okF := ParseFetchResp(fresp[4:frn], &batch)
+	t.Assert(okF && batch.CorrID == 8 && batch.Count == 1 && batch.NextOffset == 11, "Fetch response decoded")
+	rec := batch.Recs[0]
+	t.AssertEqInt(rec.Offset, 10, "record offset == 10")
+	t.Assert(strings.EqualStr(fresp[4+usize(rec.KeyOff):4+usize(rec.KeyOff+rec.KeyLen)], "k10"), "record key matches")
+	t.Assert(strings.EqualStr(fresp[4+usize(rec.ValOff):4+usize(rec.ValOff+rec.ValLen)], "{\"kind\":\"transfer\",\"from\":10,\"to\":20}"), "record value matches")
+
+	// Corrupt 1 byte inside message payload -> CRC32 must reject!
+	fresp[frn-2] ^= 0xff
+	t.Assert(!ParseFetchResp(fresp[4:frn], &batch), "corrupted Kafka message CRC32 rejected")
+}

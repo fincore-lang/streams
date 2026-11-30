@@ -1,0 +1,96 @@
+// Kafka / Redpanda binary wire worker: consumes events from an input topic,
+// commits to the local O_APPEND+fdatasync WAL, propagates incrementally through
+// the pure DBSP Datalog pipeline, and produces +/-1 Δalert events to an output topic!
+package server with Net, Stdio, Syscall, Div, Unsafe
+
+import (
+	"std/json"
+	"std/strings"
+	"github.com/rosenk/finc-streams/topology"
+	"github.com/rosenk/finc-streams/wal"
+	"github.com/rosenk/finc-streams/kafka"
+)
+
+var (
+	kCli   kafka.Client
+	kBatch kafka.FetchBatch
+)
+
+func parseEventJSON(body const []byte) (topology.Event, bool) {
+	var ev topology.Event
+	kindStr, okK := json.GetString(body, "kind")
+	if !okK {
+		return ev, false
+	}
+	if strings.EqualStr(kindStr, "transfer") {
+		ev.Kind = topology.EvTransfer
+	} else if strings.EqualStr(kindStr, "sanction") {
+		ev.Kind = topology.EvSanction
+	} else if strings.EqualStr(kindStr, "whitelist") {
+		ev.Kind = topology.EvWhitelist
+	} else if strings.EqualStr(kindStr, "watermark") {
+		ev.Kind = topology.EvWatermark
+	} else {
+		return ev, false
+	}
+	if ts, ok := json.GetUint(body, "ts_ms"); ok {
+		ev.TsMs = ts
+	}
+	if fr, ok := json.GetUint(body, "from"); ok {
+		ev.From = fr
+	} else if acc, ok2 := json.GetUint(body, "account"); ok2 {
+		ev.From = acc
+	}
+	if to, ok := json.GetUint(body, "to"); ok {
+		ev.To = to
+	}
+	if amt, ok := json.GetInt(body, "amount"); ok {
+		ev.Amount = amt
+	} else if wt, ok2 := json.GetInt(body, "weight"); ok2 {
+		ev.Amount = wt
+	}
+	return ev, true
+}
+
+// RunKafkaStream connects to a Kafka/Redpanda broker over pure TCP wire protocol,
+// fetches batches from `inTopic`, persists + evaluates DBSP Datalog rules, and
+// produces exact +/-1 alert deltas to `outTopic`.
+func RunKafkaStream(io Stdio, net Net, sys Syscall, broker string, inTopic string, outTopic string, partition i32, walPath string, pipe *topology.FraudPipeline, w *wal.EventWAL) error with Div, Unsafe {
+	kCli.Init()
+	conn := kafka.Dial(net, broker)?
+	defer conn.Close()
+
+	offset := i64(w.Journal.Count)
+	var msg [256]byte
+	mn := formatTo(msg[:], "finc-streams kafka worker connected to %s (in=%s[%d]@%d -> out=%s)\n",
+		broker, inTopic, u64(partition), u64(offset), outTopic)
+	_ = io.WriteStdout(msg[:mn])
+
+	for {
+		rxLen, err := kCli.Fetch(&conn, inTopic, partition, offset, 250, &kBatch)
+		if err != nil {
+			return err
+		}
+		if rxLen == 0 || kBatch.Count == 0 {
+			continue
+		}
+		for i := usize(0); i < kBatch.Count; i++ {
+			rec := kBatch.Recs[i]
+			val := kCli.RxBuf[usize(rec.ValOff) : usize(rec.ValOff+rec.ValLen)]
+			if ev, ok := parseEventJSON(val); ok {
+				w.AppendSync(sys, walPath, ev)?
+				pipe.Apply(ev, &evDelta)
+				for ai := usize(0); ai < evDelta.AlertDeltas.Count; ai++ {
+					ae := evDelta.AlertDeltas.Entries[ai]
+					var kbuf [32]byte
+					kn := formatTo(kbuf[:], "acc-%d", ae.Key)
+					var vbuf [128]byte
+					vn := formatTo(vbuf[:], "{\"account\":%d,\"weight\":%d,\"watermark_ms\":%d}",
+						ae.Key, ae.Weight, pipe.Window.Watermark)
+					_, _ = kCli.Produce(&conn, outTopic, partition, kbuf[:kn], vbuf[:vn])
+				}
+			}
+			offset = rec.Offset + 1
+		}
+	}
+}

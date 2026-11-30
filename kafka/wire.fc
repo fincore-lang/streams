@@ -1,0 +1,498 @@
+// Package kafka implements a zero-libc, zero-GC Apache Kafka / Redpanda binary
+// TCP wire protocol client (ApiVersions, Metadata, Produce v0, Fetch v0) with
+// IEEE CRC32 message checksums — isolated to `Net, Div` ONLY (zero FS/Exec/Env/Unsafe).
+package kafka with Net, Div
+
+const (
+	ApiProduce     i16 = 0
+	ApiFetch       i16 = 1
+	ApiMetadata    i16 = 3
+	ApiApiVersions i16 = 18
+
+	MaxWireBuf     usize = 65536
+	MaxFetchedRecs usize = 64
+)
+
+func putBE16(dst []byte, off usize, v u16) {
+	dst[off+0] = byte((v >> 8) & 0xff)
+	dst[off+1] = byte(v & 0xff)
+}
+
+func putBE32(dst []byte, off usize, v u32) {
+	dst[off+0] = byte((v >> 24) & 0xff)
+	dst[off+1] = byte((v >> 16) & 0xff)
+	dst[off+2] = byte((v >> 8) & 0xff)
+	dst[off+3] = byte(v & 0xff)
+}
+
+func putBE64(dst []byte, off usize, v u64) {
+	putBE32(dst, off, u32(v>>32))
+	putBE32(dst, off+4, u32(v&0xffffffff))
+}
+
+func getBE16(src const []byte, off usize) u16 {
+	return (u16(src[off]) << 8) | u16(src[off+1])
+}
+
+func getBE32(src const []byte, off usize) u32 {
+	return (u32(src[off+0]) << 24) | (u32(src[off+1]) << 16) | (u32(src[off+2]) << 8) | u32(src[off+3])
+}
+
+func getBE64(src const []byte, off usize) u64 {
+	return (u64(getBE32(src, off)) << 32) | u64(getBE32(src, off+4))
+}
+
+// CRC32 computes the standard IEEE 802.3 CRC-32 (polynomial 0xEDB88320) used by Kafka.
+func CRC32(data const []byte) u32 {
+	var crc u32 = 0xffffffff
+	for i := usize(0); i < len(data); i++ {
+		crc ^= u32(data[i])
+		for b := u32(0); b < 8; b++ {
+			if (crc & 1) != 0 {
+				crc = (crc >> 1) ^ 0xedb88320
+			} else {
+				crc = crc >> 1
+			}
+		}
+	}
+	return ^crc
+}
+
+func putKafkaStr(dst []byte, pos usize, s string) usize {
+	b := strView(s)
+	if pos+2+len(b) > len(dst) {
+		return pos
+	}
+	putBE16(dst, pos, u16(len(b)))
+	pos += 2
+	for i := usize(0); i < len(b); i++ {
+		dst[pos+i] = b[i]
+	}
+	return pos + len(b)
+}
+
+func putReqHeader(dst []byte, apiKey i16, apiVer i16, corrID i32, clientID string) usize {
+	// Bytes 0..4 reserved for 32-bit frame length
+	putBE16(dst, 4, u16(apiKey))
+	putBE16(dst, 6, u16(apiVer))
+	putBE32(dst, 8, u32(corrID))
+	return putKafkaStr(dst, 12, clientID)
+}
+
+func finishFrame(dst []byte, endPos usize) usize {
+	if endPos < 4 {
+		return 0
+	}
+	putBE32(dst, 0, u32(endPos-4))
+	return endPos
+}
+
+// ---------------------------------------------------------------------------
+// Pure Kafka Wire Encoders & Decoders (100% Layer-2 Total)
+
+func EncodeApiVersionsReq(dst []byte, corrID i32, clientID string) usize {
+	if len(dst) < 64 {
+		return 0
+	}
+	pos := putReqHeader(dst, ApiApiVersions, 0, corrID, clientID)
+	return finishFrame(dst, pos)
+}
+
+func EncodeMetadataReq(dst []byte, corrID i32, clientID string, topic string) usize {
+	if len(dst) < 64+len(topic) {
+		return 0
+	}
+	pos := putReqHeader(dst, ApiMetadata, 0, corrID, clientID)
+	putBE32(dst, pos, 1) // topics array len = 1
+	pos += 4
+	pos = putKafkaStr(dst, pos, topic)
+	return finishFrame(dst, pos)
+}
+
+// EncodeProduceReq builds a Kafka Produce v0 frame for one keyed message.
+func EncodeProduceReq(dst []byte, corrID i32, clientID string, topic string, partition i32, key const []byte, val const []byte) usize {
+	msgBodyLen := 4 + 1 + 1 + 4 + len(key) + 4 + len(val) // crc + magic + attrs + key + val
+	msgSetLen := 8 + 4 + msgBodyLen                       // offset + msgSize + body
+	if len(dst) < 96+len(topic)+msgSetLen {
+		return 0
+	}
+	pos := putReqHeader(dst, ApiProduce, 0, corrID, clientID)
+	putBE16(dst, pos, 1) // acks = 1
+	pos += 2
+	putBE32(dst, pos, 5000) // timeout_ms = 5000
+	pos += 4
+	putBE32(dst, pos, 1) // topic_data array len = 1
+	pos += 4
+	pos = putKafkaStr(dst, pos, topic)
+	putBE32(dst, pos, 1) // partition_data array len = 1
+	pos += 4
+	putBE32(dst, pos, u32(partition))
+	pos += 4
+	putBE32(dst, pos, u32(msgSetLen))
+	pos += 4
+
+	// MessageSet entry
+	putBE64(dst, pos, 0) // offset = 0
+	pos += 8
+	putBE32(dst, pos, u32(msgBodyLen))
+	pos += 4
+	crcOff := pos
+	pos += 4 // CRC32 placeholder
+	crcStart := pos
+	dst[pos] = 0   // magic = 0
+	dst[pos+1] = 0 // attributes = 0 (no compression)
+	pos += 2
+	if len(key) == 0 {
+		putBE32(dst, pos, 0xffffffff) // null key (-1)
+		pos += 4
+	} else {
+		putBE32(dst, pos, u32(len(key)))
+		pos += 4
+		for i := usize(0); i < len(key); i++ {
+			dst[pos+i] = key[i]
+		}
+		pos += len(key)
+	}
+	putBE32(dst, pos, u32(len(val)))
+	pos += 4
+	for i := usize(0); i < len(val); i++ {
+		dst[pos+i] = val[i]
+	}
+	pos += len(val)
+
+	putBE32(dst, crcOff, CRC32(dst[crcStart:pos]))
+	return finishFrame(dst, pos)
+}
+
+type ProduceResult struct {
+	CorrID     i32
+	ErrorCode  i16
+	BaseOffset i64
+}
+
+// ParseProduceResp parses a Produce v0 response body (bytes AFTER the 4-byte frame length).
+func ParseProduceResp(body const []byte) (ProduceResult, bool) {
+	var r ProduceResult
+	if len(body) < 10 {
+		return r, false
+	}
+	r.CorrID = i32(getBE32(body, 0))
+	nTopics := getBE32(body, 4)
+	if nTopics < 1 {
+		return r, false
+	}
+	pos := usize(8)
+	tLen := usize(getBE16(body, pos))
+	pos += 2 + tLen
+	if pos+4 > len(body) {
+		return r, false
+	}
+	nParts := getBE32(body, pos)
+	pos += 4
+	if nParts < 1 || pos+14 > len(body) {
+		return r, false
+	}
+	// partition(4) + error_code(2) + base_offset(8)
+	r.ErrorCode = i16(getBE16(body, pos+4))
+	r.BaseOffset = i64(getBE64(body, pos+6))
+	return r, true
+}
+
+// EncodeFetchReq builds a Kafka Fetch v0 request frame for `(topic, partition, offset)`.
+func EncodeFetchReq(dst []byte, corrID i32, clientID string, topic string, partition i32, offset i64, maxWaitMs i32, maxBytes i32) usize {
+	if len(dst) < 96+len(topic) {
+		return 0
+	}
+	pos := putReqHeader(dst, ApiFetch, 0, corrID, clientID)
+	putBE32(dst, pos, 0xffffffff) // replica_id = -1 (ordinary consumer)
+	pos += 4
+	putBE32(dst, pos, u32(maxWaitMs))
+	pos += 4
+	putBE32(dst, pos, 1) // min_bytes = 1
+	pos += 4
+	putBE32(dst, pos, 1) // topics array len = 1
+	pos += 4
+	pos = putKafkaStr(dst, pos, topic)
+	putBE32(dst, pos, 1) // partitions array len = 1
+	pos += 4
+	putBE32(dst, pos, u32(partition))
+	pos += 4
+	putBE64(dst, pos, u64(offset))
+	pos += 8
+	putBE32(dst, pos, u32(maxBytes))
+	pos += 4
+	return finishFrame(dst, pos)
+}
+
+type FetchedRecord struct {
+	Offset i64
+	KeyOff u32
+	KeyLen u32
+	ValOff u32
+	ValLen u32
+}
+
+type FetchBatch struct {
+	CorrID        i32
+	ErrorCode     i16
+	HighWatermark i64
+	Recs          [MaxFetchedRecs]FetchedRecord
+	Count         usize
+	NextOffset    i64
+}
+
+// ParseFetchResp decodes a Kafka Fetch v0 response body (after 4-byte length),
+// validating each message's IEEE CRC32 and populating `out` with slice offsets into `body`.
+func ParseFetchResp(body const []byte, out *FetchBatch) bool {
+	out.Count = 0
+	out.ErrorCode = 0
+	out.HighWatermark = 0
+	out.NextOffset = 0
+	if len(body) < 10 {
+		return false
+	}
+	out.CorrID = i32(getBE32(body, 0))
+	nTopics := getBE32(body, 4)
+	if nTopics < 1 {
+		return false
+	}
+	pos := usize(8)
+	tLen := usize(getBE16(body, pos))
+	pos += 2 + tLen
+	if pos+4 > len(body) {
+		return false
+	}
+	nParts := getBE32(body, pos)
+	pos += 4
+	if nParts < 1 || pos+18 > len(body) {
+		return false
+	}
+	// partition(4) + error_code(2) + high_watermark(8) + message_set_size(4)
+	out.ErrorCode = i16(getBE16(body, pos+4))
+	out.HighWatermark = i64(getBE64(body, pos+6))
+	msSize := usize(getBE32(body, pos+14))
+	pos += 18
+	msEnd := pos + msSize
+	if msEnd > len(body) {
+		msEnd = len(body)
+	}
+
+	for step := usize(0); step < MaxFetchedRecs; step++ {
+		if pos+12 > msEnd || out.Count >= MaxFetchedRecs {
+			break
+		}
+		off := i64(getBE64(body, pos))
+		msz := usize(getBE32(body, pos+8))
+		pos += 12
+		if pos+msz > msEnd || msz < 14 {
+			break // partial trailing message in Fetch max_bytes window
+		}
+		msgEnd := pos + msz
+		gotCRC := getBE32(body, pos)
+		if CRC32(body[pos+4:msgEnd]) != gotCRC {
+			return false
+		}
+		magic := body[pos+4]
+		mp := pos + 6 // past crc(4) + magic(1) + attrs(1)
+		if magic == 1 {
+			mp += 8 // v1 timestamp(int64)
+		}
+		if mp+4 > msgEnd {
+			return false
+		}
+		kLenRaw := i32(getBE32(body, mp))
+		mp += 4
+		var kOff u32 = 0
+		var kLen u32 = 0
+		if kLenRaw > 0 {
+			if mp+usize(kLenRaw) > msgEnd {
+				return false
+			}
+			kOff = u32(mp)
+			kLen = u32(kLenRaw)
+			mp += usize(kLenRaw)
+		}
+		if mp+4 > msgEnd {
+			return false
+		}
+		vLenRaw := i32(getBE32(body, mp))
+		mp += 4
+		var vOff u32 = 0
+		var vLen u32 = 0
+		if vLenRaw > 0 {
+			if mp+usize(vLenRaw) > msgEnd {
+				return false
+			}
+			vOff = u32(mp)
+			vLen = u32(vLenRaw)
+		}
+		out.Recs[out.Count] = FetchedRecord{
+			Offset: off,
+			KeyOff: kOff,
+			KeyLen: kLen,
+			ValOff: vOff,
+			ValLen: vLen,
+		}
+		out.Count++
+		out.NextOffset = off + 1
+		pos = msgEnd
+	}
+	return true
+}
+
+// ---------------------------------------------------------------------------
+// Zero-GC TCP Kafka Wire Client
+
+type Client struct {
+	CorrSeq i32
+	TxBuf   [MaxWireBuf]byte
+	RxBuf   [MaxWireBuf]byte
+}
+
+func (c *Client) Init() {
+	c.CorrSeq = 1
+}
+
+// Dial opens a TCP connection to a Kafka or Redpanda broker (`host_ip:9092`).
+func Dial(net Net, addr string) (Conn, error) with Div {
+	return net.DialTCP(addr)
+}
+
+func writeAll(conn *Conn, data const []byte) error with Div {
+	for rem := data; len(rem) > 0; {
+		n := (*conn).Write(rem)?
+		if n == 0 {
+			return ErrZeroWrite
+		}
+		rem = rem[n:]
+	}
+	return nil
+}
+
+func readExact(conn *Conn, dst []byte) error with Div {
+	got := usize(0)
+	for got < len(dst) {
+		n := (*conn).Read(dst[got:])?
+		if n == 0 {
+			return ErrEOF
+		}
+		got += n
+	}
+	return nil
+}
+
+func (c *Client) roundTrip(conn *Conn, reqLen usize) (usize, error) with Div {
+	writeAll(conn, c.TxBuf[:reqLen])?
+	var lenHdr [4]byte
+	readExact(conn, lenHdr[:])?
+	respLen := usize(getBE32(lenHdr[:], 0))
+	if respLen > MaxWireBuf {
+		return 0, ErrIO
+	}
+	readExact(conn, c.RxBuf[:respLen])?
+	return respLen, nil
+}
+
+// Produce sends one message to `(topic, partition)` over an open broker TCP connection.
+func (c *Client) Produce(conn *Conn, topic string, partition i32, key const []byte, val const []byte) (ProduceResult, error) with Div {
+	var zero ProduceResult
+	cid := c.CorrSeq
+	c.CorrSeq++
+	n := EncodeProduceReq(c.TxBuf[:], cid, "finc-streams", topic, partition, key, val)
+	if n == 0 {
+		return zero, ErrIO
+	}
+	rn, err := c.roundTrip(conn, n)
+	if err != nil {
+		return zero, err
+	}
+	res, ok := ParseProduceResp(c.RxBuf[:rn])
+	if !ok || res.CorrID != cid || res.ErrorCode != 0 {
+		return res, ErrIO
+	}
+	return res, nil
+}
+
+// Fetch retrieves a batch of messages from `(topic, partition)` starting at `offset`.
+// Slices inside `batch` point into `c.RxBuf[:rxLen]`!
+func (c *Client) Fetch(conn *Conn, topic string, partition i32, offset i64, maxWaitMs i32, batch *FetchBatch) (usize, error) with Div {
+	cid := c.CorrSeq
+	c.CorrSeq++
+	n := EncodeFetchReq(c.TxBuf[:], cid, "finc-streams", topic, partition, offset, maxWaitMs, 32768)
+	if n == 0 {
+		return 0, ErrIO
+	}
+	rn, err := c.roundTrip(conn, n)
+	if err != nil {
+		return 0, err
+	}
+	if !ParseFetchResp(c.RxBuf[:rn], batch) || batch.CorrID != cid || batch.ErrorCode != 0 {
+		return 0, ErrIO
+	}
+	return rn, nil
+}
+
+// EncodeMockProduceResp encodes a valid Kafka Produce v0 response frame (for testing/broker).
+func EncodeProduceRespFrame(dst []byte, corrID i32, topic string, partition i32, errCode i16, baseOffset i64) usize {
+	if len(dst) < 32+len(topic) {
+		return 0
+	}
+	putBE32(dst, 4, u32(corrID))
+	putBE32(dst, 8, 1) // 1 topic
+	pos := putKafkaStr(dst, 12, topic)
+	putBE32(dst, pos, 1) // 1 partition
+	pos += 4
+	putBE32(dst, pos, u32(partition))
+	putBE16(dst, pos+4, u16(errCode))
+	putBE64(dst, pos+6, u64(baseOffset))
+	pos += 14
+	return finishFrame(dst, pos)
+}
+
+// EncodeFetchRespFrame encodes a valid Kafka Fetch v0 response frame carrying one message.
+func EncodeFetchRespFrame(dst []byte, corrID i32, topic string, partition i32, hwm i64, offset i64, key const []byte, val const []byte) usize {
+	msgBodyLen := 4 + 1 + 1 + 4 + len(key) + 4 + len(val)
+	msgSetLen := 8 + 4 + msgBodyLen
+	if len(dst) < 64+len(topic)+msgSetLen {
+		return 0
+	}
+	putBE32(dst, 4, u32(corrID))
+	putBE32(dst, 8, 1)
+	pos := putKafkaStr(dst, 12, topic)
+	putBE32(dst, pos, 1)
+	pos += 4
+	putBE32(dst, pos, u32(partition))
+	putBE16(dst, pos+4, 0) // error_code = 0
+	putBE64(dst, pos+6, u64(hwm))
+	putBE32(dst, pos+14, u32(msgSetLen))
+	pos += 18
+
+	putBE64(dst, pos, u64(offset))
+	putBE32(dst, pos+8, u32(msgBodyLen))
+	pos += 12
+	crcOff := pos
+	pos += 4
+	crcStart := pos
+	dst[pos] = 0
+	dst[pos+1] = 0
+	pos += 2
+	if len(key) == 0 {
+		putBE32(dst, pos, 0xffffffff)
+		pos += 4
+	} else {
+		putBE32(dst, pos, u32(len(key)))
+		pos += 4
+		for i := usize(0); i < len(key); i++ {
+			dst[pos+i] = key[i]
+		}
+		pos += len(key)
+	}
+	putBE32(dst, pos, u32(len(val)))
+	pos += 4
+	for i := usize(0); i < len(val); i++ {
+		dst[pos+i] = val[i]
+	}
+	pos += len(val)
+	putBE32(dst, crcOff, CRC32(dst[crcStart:pos]))
+	return finishFrame(dst, pos)
+}

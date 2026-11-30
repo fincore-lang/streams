@@ -20,7 +20,8 @@ volume(Acc)         =  incremental Z-Set sum of incoming transfer amounts
 | :--- | :--- | :--- |
 | `topology/` | `package topology pure` | 100% Layer-2 Total, zero I/O, zero `Net`, zero `FS`, zero `Div`, zero `Unsafe` |
 | `wal/` | `package wal with FS, Syscall, Unsafe` | Power-loss-safe `O_APPEND` + `fdatasync(2)` WAL + torn-write recovery (zero `Net`, zero `Div`) |
-| `server/` | `package server with Net, Stdio, Syscall, Div, Unsafe` | Zero-GC HTTP/1.1 API (`POST /events`, `GET /views`, `GET /health`) |
+| `kafka/` | `package kafka with Net, Div` | Zero-libc Apache Kafka / Redpanda binary TCP wire protocol (`ApiVersions`, `Metadata`, `Produce`, `Fetch` + IEEE CRC32) |
+| `server/` | `package server with Net, Stdio, Syscall, Div, Unsafe` | Zero-GC HTTP/1.1 API (`POST /events`, `GET /views`) & Kafka/Redpanda DBSP stream worker |
 
 ## Build, Test & Benchmark
 
@@ -29,12 +30,13 @@ finc build -o bin/finc-streams .
 ./bin/finc-streams --test     # O_APPEND+fdatasync WAL -> torn-tail crash -> replay -> -1 window retraction
 ./bin/finc-streams --bench    # 50,000 incremental DBSP events throughput benchmark
 finc test ./topology
+finc test ./kafka
 finc check --json .
 finc mem .
 
-# Run live HTTP server:
+# Mode 1 — Standalone HTTP/JSON streaming server:
 ./bin/finc-streams --serve=127.0.0.1:8080 --wal=/tmp/streams.wal
-curl -X POST http://127.0.0.1:8080/events -d '{"kind":"sanction","account":10}'
-curl -X POST http://127.0.0.1:8080/events -d '{"kind":"transfer","ts_ms":1000,"from":10,"to":20,"amount":500}'
-curl http://127.0.0.1:8080/views
+
+# Mode 2 — Direct Kafka / Redpanda wire worker (zero librdkafka!):
+./bin/finc-streams --kafka=127.0.0.1:9092 --in-topic=transfers --out-topic=fraud-alerts --wal=/tmp/streams.wal
 ```
