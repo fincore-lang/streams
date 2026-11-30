@@ -1,22 +1,21 @@
-FINC ?= /home/rossen/dev/finc/bin/finc
-FINCROOT ?= /home/rossen/dev/finc
+FINC ?= finc
 
 .PHONY: build test bench mem up down logs consume-alerts
 
 build:
 	mkdir -p bin
-	FINCROOT=$(FINCROOT) FINCORE_ROOT=$(FINCROOT) $(FINC) build -o bin/finc-streams .
+	$(FINC) build -o bin/finc-streams .
 
 test: build
 	./bin/finc-streams --test
-	FINCROOT=$(FINCROOT) FINCORE_ROOT=$(FINCROOT) $(FINC) test ./topology
-	FINCROOT=$(FINCROOT) FINCORE_ROOT=$(FINCROOT) $(FINC) test ./kafka
+	$(FINC) test ./topology
+	$(FINC) test ./kafka
 
 bench: build
 	./bin/finc-streams --bench
 
 mem:
-	FINCROOT=$(FINCROOT) FINCORE_ROOT=$(FINCROOT) $(FINC) mem .
+	$(FINC) mem .
 
 up: build
 	docker compose up -d --build
