@@ -31,4 +31,9 @@ func TestFraudPipelineIncrementalAndRetractions(t *testing.T) {
 	t.AssertEqInt(delta.AlertDeltas.Weight(30), -1, "30 alert retracted (-1) on window expiration")
 	t.AssertEqInt(pipe.WindowVolume.State.Weight(20), 0, "volume(20) retracted to 0")
 	t.AssertEqInt(pipe.WindowVolume.State.Weight(30), 450, "volume(30) still active inside window")
+
+	// 5. Synchronous Lustre spike detector (`std/flow` + `|>`) triggers when rolling avg >= 600
+	t.Assert(!pipe.VolumeSpike && pipe.SpikesDetected == 0, "no spike yet at avg 475")
+	pipe.Apply(Event{Kind: EvTransfer, TsMs: 6500, From: 40, To: 50, Amount: 1200}, &delta)
+	t.Assert(pipe.VolumeSpike && pipe.SpikesDetected == 1, "rolling avg spike detected via std/flow |>")
 }

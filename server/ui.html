@@ -67,6 +67,7 @@
     <span class="pill kafka" id="pKafka">standalone</span>
     <span class="pill" id="pWal">WAL: 0 entries</span>
     <span class="pill" id="pWm">WM: 0 ms</span>
+    <span class="pill" id="pSpike">Avg: $0</span>
     <a class="pill kafka" id="consoleLink" href="http://localhost:8081" target="_blank" style="display:none">Redpanda Console ↗</a>
   </div>
 </header>
@@ -284,6 +285,10 @@ async function refresh() {
     document.getElementById('pStatus').textContent = 'LIVE · OK';
     document.getElementById('pWal').textContent = `WAL: ${v.wal_entries} entries (${v.wal_fsyncs} fsyncs)`;
     document.getElementById('pWm').textContent = `WM: ${v.watermark_ms} ms`;
+    const sp = document.getElementById('pSpike');
+    sp.textContent = v.volume_spike ? `SPIKE! Avg: $${v.rolling_avg_amount} (${v.spikes_detected})` : `Avg: $${v.rolling_avg_amount || 0}`;
+    sp.style.borderColor = v.volume_spike ? '#991b1b' : '';
+    sp.style.color = v.volume_spike ? '#fca5a5' : '';
     if (v.kafka_broker) {
       document.getElementById('pKafka').textContent = `Kafka: ${v.kafka_broker} (off=${v.kafka_offset})`;
       document.getElementById('consoleLink').style.display = '';

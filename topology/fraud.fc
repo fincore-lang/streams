@@ -10,7 +10,10 @@
 // Sealed `pure`: compiler (`E5004`) proves zero I/O, zero Net, zero FS, zero Div.
 package topology pure
 
-import "std/datalog"
+import (
+	"std/datalog"
+	"std/flow"
+)
 
 const (
 	EvTransfer  u8 = 1 // From -> To, Amount at TsMs
@@ -51,6 +54,14 @@ type FraudPipeline struct {
 	AlertsRaised   u64
 	AlertsCleared  u64
 
+	// Discrete synchronous Lustre-style transfer spike detector (`std/flow` + `|>`)
+	AmtWin         flow.WindowSum[8]
+	SpikeTrig      flow.Hysteresis
+	SpikeEdge      flow.RisingEdge
+	RollingAvgAmt  i64
+	VolumeSpike    bool
+	SpikesDetected u64
+
 	// Scratch delta buffers (reused across steps -> zero stack bloat!)
 	dSeeds   datalog.ZSet1[MaxAccounts, u64]
 	dEdges   datalog.ZSet2[MaxEdges, u64, u64]
@@ -70,6 +81,12 @@ func (p *FraudPipeline) Init(windowMs u64) {
 	p.EventsApplied = 0
 	p.AlertsRaised = 0
 	p.AlertsCleared = 0
+	p.AmtWin.Reset()
+	p.SpikeTrig.Init(300, 600, false)
+	p.SpikeEdge.Reset()
+	p.RollingAvgAmt = 0
+	p.VolumeSpike = false
+	p.SpikesDetected = 0
 }
 
 func (p *FraudPipeline) expireVolume(nowMs u64) {
@@ -109,6 +126,13 @@ func (p *FraudPipeline) Apply(ev Event, out *StepDelta) {
 		_ = p.dVol.Add(ev.To, ev.Amount)
 		out.ExpiredTransfers = p.Window.AdvanceWatermark(ev.TsMs, p.WindowMs, &p.dEdges)
 		p.expireVolume(p.Window.Watermark)
+		// Pure synchronous dataflow pipeline via `|>`: WindowAvg -> Hysteresis -> RisingEdge
+		avg := ev.Amount |> p.AmtWin.StepAvg
+		p.RollingAvgAmt = avg
+		p.VolumeSpike = avg |> p.SpikeTrig.Step
+		if p.VolumeSpike |> p.SpikeEdge.Step {
+			p.SpikesDetected++
+		}
 	} else if ev.Kind == EvSanction {
 		w := ev.Amount
 		if w == 0 {

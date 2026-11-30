@@ -1,8 +1,8 @@
 # finc-streams
 
-A **zero-GC, compile-time-verified Incremental Streaming Datalog (DBSP)** engine with **power-loss-safe `O_APPEND` + `fdatasync(2)` WAL** crash recovery, **native Kafka/Redpanda binary wire protocol (Produce v3 / Fetch v4 / RecordBatch v2 + CRC32C)**, and an **embedded live Web Dashboard** — written 100% in **FinCore**.
+A **zero-GC, compile-time-verified Incremental Streaming Datalog (DBSP)** engine with **power-loss-safe `O_APPEND` + `fdatasync(2)` WAL** crash recovery, **native Kafka/Redpanda binary wire protocol (Produce v3 / Fetch v4 / RecordBatch v2 + CRC32C)**, **Go-style CSP `select` multi-fiber actor concurrency**, **Lustre synchronous spike detection (`std/flow` + `|>`)**, and an **embedded live Web Dashboard** — written 100% in **FinCore v0.13**.
 
-Think **Feldera / Materialize / Kafka Streams** compiled into a **184 KB standalone static binary** (`FROM scratch` container!) with a **621 KB exact worst-case RAM certificate (`finc mem`)**.
+Think **Feldera / Materialize / Kafka Streams** compiled into a **192 KB standalone static binary** (`FROM scratch` container!) with an **852 KB exact worst-case RAM certificate (`finc mem`, including M:N fiber stacks)**.
 
 ## Quickstart with Docker Compose (Redpanda + Console + Live Dashboard)
 

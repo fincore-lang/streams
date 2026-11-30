@@ -1,20 +1,38 @@
 // Package server exposes the live DBSP Streaming Datalog engine over a zero-GC
 // HTTP/1.1 API (`GET /` live dashboard, `POST /events`, `GET /views`, `GET /health`),
-// optionally bridged bidirectionally to Kafka / Redpanda over pure binary wire TCP.
-package server with Net, Stdio, Syscall, Div, Unsafe
+// powered by FinCore v0.13 CSP concurrency (`NewFiberScope` + bounded `chan.Chan` +
+// Go-style `select` + zero-alloc stack `chan.After` & `chan.NewTicker`).
+package server with Net, Listener, Stdio, Syscall, Clock, Div, Unsafe
 
 import (
+	"std/chan"
 	"std/json"
 	"std/strings"
 	"github.com/rosenk/finc-streams/topology"
 	"github.com/rosenk/finc-streams/wal"
 )
 
-const uiHTML = embedBytes("ui.html")
+const (
+	uiHTML = embedBytes("ui.html")
+
+	ReqViews u8 = 1
+	ReqPost  u8 = 2
+)
+
+type HttpReq struct {
+	Kind    u8
+	BodyLen usize
+	Body    [1024]byte
+}
+
+type HttpResp struct {
+	Ok   bool
+	Len  usize
+	Data [4096]byte
+}
 
 var (
-	reqBuf  [16384]byte
-	jb      json.Builder[32768]
+	jb      json.Builder[4096]
 	evDelta topology.StepDelta
 )
 
@@ -105,6 +123,9 @@ func buildViewsJSON(pipe const *topology.FraudPipeline, w const *wal.EventWAL, b
 	jb.FieldUint("wal_fsyncs", w.FsyncCount)
 	jb.FieldUint("alerts_raised_total", pipe.AlertsRaised)
 	jb.FieldUint("alerts_cleared_total", pipe.AlertsCleared)
+	jb.FieldInt("rolling_avg_amount", pipe.RollingAvgAmt)
+	jb.FieldBool("volume_spike", pipe.VolumeSpike)
+	jb.FieldUint("spikes_detected", pipe.SpikesDetected)
 	if bridge.Enabled {
 		jb.FieldStr("kafka_broker", bridge.Broker)
 		jb.FieldUint("kafka_offset", u64(bridge.Offset))
@@ -223,26 +244,29 @@ func handlePostEvent(net Net, sys Syscall, walPath string, pipe *topology.FraudP
 	return jb.Bytes(), true
 }
 
-// Serve runs the single-binary HTTP/1.1 DBSP streaming server + embedded Web UI
-// on `addr` (e.g. "0.0.0.0:8080"), optionally bridged to a live Kafka/Redpanda broker.
-func Serve(io Stdio, net Net, sys Syscall, addr string, walPath string, pipe *topology.FraudPipeline, w *wal.EventWAL, bridge *KafkaBridge) error with Div, Unsafe {
-	ln := net.ListenTCP(addr)?
-	defer ln.Close()
-
-	var msg [320]byte
-	var mn usize = 0
-	if bridge.Enabled {
-		mn = formatTo(msg[:], "finc-streams listening on http://%s (kafka=%s in=%s out=%s wal=%s recovered=%d)\n",
-			addr, bridge.Broker, bridge.InTopic, bridge.OutTopic, walPath, u64(w.Journal.Count))
-	} else {
-		mn = formatTo(msg[:], "finc-streams listening on http://%s (standalone wal=%s recovered=%d window=%dms)\n",
-			addr, walPath, u64(w.Journal.Count), pipe.WindowMs)
+func makeResp(ok bool, src const []byte) HttpResp {
+	var r HttpResp
+	r.Ok = ok
+	n := len(src)
+	if n > len(r.Data) {
+		n = len(r.Data)
 	}
-	_ = io.WriteStdout(msg[:mn])
+	for i := usize(0); i < n; i++ {
+		r.Data[i] = src[i]
+	}
+	r.Len = n
+	return r
+}
 
+func serveHTTPLoop(ln Listener, clock Clock, reqCh *chan.Chan[8, HttpReq], respCh *chan.Chan[8, HttpResp]) with Div {
+	defer ln.Close()
+	var reqBuf [4096]byte
 	for {
 		conn, aerr := ln.Accept()
 		if aerr != nil {
+			if Cancelled() != nil {
+				break
+			}
 			continue
 		}
 		rn := readHTTPRequest(&conn, reqBuf[:])
@@ -250,23 +274,43 @@ func Serve(io Stdio, net Net, sys Syscall, addr string, walPath string, pipe *to
 			req := reqBuf[:rn]
 			if strings.HasPrefix(req, strView("GET / ")) || strings.HasPrefix(req, strView("GET /index.html")) {
 				_ = sendResp(&conn, "200 OK", "text/html; charset=utf-8", uiHTML)
-			} else if strings.HasPrefix(req, strView("GET /views")) {
-				if bridge.Enabled {
-					_, _ = bridge.DrainOnce(net, sys, walPath, pipe, w, 5, &evDelta)
-				}
-				_ = sendJSON(&conn, "200 OK", buildViewsJSON(pipe, w, bridge))
 			} else if strings.HasPrefix(req, strView("GET /health")) {
-				_ = sendJSON(&conn, "200 OK", strView("{\"ok\":true,\"engine\":\"finc-streams-dbsp\"}\n"))
+				_ = sendJSON(&conn, "200 OK", strView("{\"ok\":true,\"engine\":\"finc-streams-dbsp-csp\"}\n"))
+			} else if strings.HasPrefix(req, strView("GET /views")) {
+				_ = reqCh.Send(HttpReq{Kind: ReqViews})
+				tm := chan.After(clock, 2_000_000_000)
+				select {
+				case resp := <-respCh:
+					_ = sendJSON(&conn, "200 OK", resp.Data[:resp.Len])
+				case <-tm:
+					_ = sendJSON(&conn, "504 Gateway Timeout", strView("{\"error\":\"engine timeout\"}\n"))
+				}
 			} else if strings.HasPrefix(req, strView("POST /events")) {
 				body := req[:0]
 				if idx, found := strings.Index(req, strView("\r\n\r\n")); found {
 					body = req[idx+4:]
 				}
-				out, ok := handlePostEvent(net, sys, walPath, pipe, w, bridge, body)
-				if ok {
-					_ = sendJSON(&conn, "200 OK", out)
-				} else {
-					_ = sendJSON(&conn, "400 Bad Request", out)
+				var hr HttpReq
+				hr.Kind = ReqPost
+				bn := len(body)
+				if bn > len(hr.Body) {
+					bn = len(hr.Body)
+				}
+				for i := usize(0); i < bn; i++ {
+					hr.Body[i] = body[i]
+				}
+				hr.BodyLen = bn
+				_ = reqCh.Send(hr)
+				tm := chan.After(clock, 2_000_000_000)
+				select {
+				case resp := <-respCh:
+					if resp.Ok {
+						_ = sendJSON(&conn, "200 OK", resp.Data[:resp.Len])
+					} else {
+						_ = sendJSON(&conn, "400 Bad Request", resp.Data[:resp.Len])
+					}
+				case <-tm:
+					_ = sendJSON(&conn, "504 Gateway Timeout", strView("{\"error\":\"engine timeout\"}\n"))
 				}
 			} else {
 				_ = sendJSON(&conn, "404 Not Found", strView("{\"error\":\"use GET /, GET /views, GET /health, or POST /events\"}\n"))
@@ -274,4 +318,56 @@ func Serve(io Stdio, net Net, sys Syscall, addr string, walPath string, pipe *to
 		}
 		_ = conn.Close()
 	}
+}
+
+// Serve runs the CSP multi-fiber DBSP streaming server:
+//   - Spawned HTTP fiber (`NewFiberScope`): serves embedded dashboard & routes API calls over bounded `Chan`.
+//   - Main Engine Actor (Go-style `select`): owns `FraudPipeline` + `EventWAL` + `KafkaBridge` with ZERO
+//     shared mutable state, handling HTTP requests and automatic 50ms background Kafka topic polling!
+func Serve(io Stdio, net Net, sys Syscall, clock Clock, addr string, walPath string, pipe *topology.FraudPipeline, w *wal.EventWAL, bridge *KafkaBridge) error with Div, Unsafe {
+	ln := net.ListenTCP(addr)?
+
+	var msg [320]byte
+	var mn usize = 0
+	if bridge.Enabled {
+		mn = formatTo(msg[:], "finc-streams CSP listening on http://%s (kafka=%s in=%s out=%s wal=%s recovered=%d)\n",
+			addr, bridge.Broker, bridge.InTopic, bridge.OutTopic, walPath, u64(w.Journal.Count))
+	} else {
+		mn = formatTo(msg[:], "finc-streams CSP listening on http://%s (standalone wal=%s recovered=%d window=%dms)\n",
+			addr, walPath, u64(w.Journal.Count), pipe.WindowMs)
+	}
+	_ = io.WriteStdout(msg[:mn])
+
+	var reqCh chan.Chan[8, HttpReq]
+	var respCh chan.Chan[8, HttpResp]
+
+	scope s := NewFiberScope(2, 2) {
+		pReq := &reqCh
+		pResp := &respCh
+		_ = s.Go(func() with Div {
+			serveHTTPLoop(ln, clock, pReq, pResp)
+		})
+
+		pollTick := chan.NewTicker(clock, 50_000_000) // 50ms autonomous background Kafka drain!
+		for {
+			select {
+			case req, ok := <-reqCh:
+				if !ok {
+					break
+				}
+				if req.Kind == ReqViews {
+					out := buildViewsJSON(pipe, w, bridge)
+					_ = respCh.Send(makeResp(true, out))
+				} else if req.Kind == ReqPost {
+					out, okP := handlePostEvent(net, sys, walPath, pipe, w, bridge, req.Body[:req.BodyLen])
+					_ = respCh.Send(makeResp(okP, out))
+				}
+			case <-pollTick:
+				if bridge.Enabled {
+					_, _ = bridge.DrainOnce(net, sys, walPath, pipe, w, 10, &evDelta)
+				}
+			}
+		}
+	}
+	return nil
 }

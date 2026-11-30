@@ -147,5 +147,5 @@ func main(io Stdio, env Env, fs FS, net Net, sys Syscall, clock Clock) error wit
 	}
 	var bridge server.KafkaBridge
 	bridge.Init(kafkaBroker, inTopic, outTopic, 0, i64(evWal.Journal.Count))
-	return server.Serve(io, net, sys, addr, walPath, &pipe, &evWal, &bridge)
+	return server.Serve(io, net, sys, clock, addr, walPath, &pipe, &evWal, &bridge)
 }

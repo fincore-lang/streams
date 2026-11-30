@@ -2,7 +2,7 @@
 // topic, commits to the local O_APPEND+fdatasync WAL, propagates incrementally
 // through the pure DBSP Datalog pipeline, and produces exact +/-1 Δalert events
 // to an output topic!
-package server with Net, Stdio, Syscall, Div, Unsafe
+package server with Net, Listener, Stdio, Syscall, Clock, Div, Unsafe
 
 import (
 	"std/json"
