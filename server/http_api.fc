@@ -1,0 +1,177 @@
+// Package server exposes the live DBSP Streaming Datalog engine over a zero-GC
+// HTTP/1.1 API (`POST /events`, `GET /views`, `GET /health`).
+package server with Net, Stdio, Syscall, Div, Unsafe
+
+import (
+	"std/json"
+	"std/strings"
+	"github.com/rosenk/finc-streams/topology"
+	"github.com/rosenk/finc-streams/wal"
+)
+
+var (
+	reqBuf  [8192]byte
+	respBuf [32768]byte
+	jb      json.Builder[16384]
+	evDelta topology.StepDelta
+)
+
+func writeAll(conn *Conn, data const []byte) error with Div {
+	for rem := data; len(rem) > 0; {
+		n := (*conn).Write(rem)?
+		if n == 0 {
+			return ErrZeroWrite
+		}
+		rem = rem[n:]
+	}
+	return nil
+}
+
+func sendJSON(conn *Conn, status string, body const []byte) error with Div {
+	var hdr [256]byte
+	hn := formatTo(hdr[:], "HTTP/1.1 %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+		status, u64(len(body)))
+	writeAll(conn, hdr[:hn])?
+	return writeAll(conn, body)
+}
+
+func buildViewsJSON(pipe const *topology.FraudPipeline, w const *wal.EventWAL) const []byte {
+	jb.Reset()
+	jb.BeginObject()
+	jb.FieldUint("events_applied", pipe.EventsApplied)
+	jb.FieldUint("watermark_ms", pipe.Window.Watermark)
+	jb.FieldUint("window_ms", pipe.WindowMs)
+	jb.FieldUint("wal_entries", u64(w.Journal.Count))
+	jb.FieldUint("wal_fsyncs", w.FsyncCount)
+	jb.FieldUint("alerts_raised_total", pipe.AlertsRaised)
+	jb.FieldUint("alerts_cleared_total", pipe.AlertsCleared)
+
+	jb.BeginArrayField("active_alerts")
+	for i := usize(0); i < pipe.ActiveAlerts.State.Count; i++ {
+		if pipe.ActiveAlerts.State.Entries[i].Weight > 0 {
+			jb.ElemUint(pipe.ActiveAlerts.State.Entries[i].Key)
+		}
+	}
+	jb.EndArray()
+
+	jb.BeginArrayField("tainted")
+	for i := usize(0); i < pipe.Reach.Output.Count; i++ {
+		if pipe.Reach.Output.Entries[i].Weight > 0 {
+			jb.ElemUint(pipe.Reach.Output.Entries[i].Key)
+		}
+	}
+	jb.EndArray()
+
+	jb.BeginArrayField("window_volume")
+	for i := usize(0); i < pipe.WindowVolume.State.Count; i++ {
+		e := pipe.WindowVolume.State.Entries[i]
+		if e.Weight > 0 {
+			jb.BeginObject()
+			jb.FieldUint("account", e.Key)
+			jb.FieldInt("amount", e.Weight)
+			jb.EndObject()
+		}
+	}
+	jb.EndArray()
+
+	jb.EndObject()
+	return jb.Bytes()
+}
+
+func handlePostEvent(sys Syscall, walPath string, pipe *topology.FraudPipeline, w *wal.EventWAL, body const []byte) (const []byte, bool) with Unsafe {
+	kindStr, okK := json.GetString(body, "kind")
+	if !okK {
+		return strView("{\"error\":\"missing kind (transfer|sanction|whitelist|watermark)\"}\n"), false
+	}
+	var ev topology.Event
+	if strings.EqualStr(kindStr, "transfer") {
+		ev.Kind = topology.EvTransfer
+	} else if strings.EqualStr(kindStr, "sanction") {
+		ev.Kind = topology.EvSanction
+	} else if strings.EqualStr(kindStr, "whitelist") {
+		ev.Kind = topology.EvWhitelist
+	} else if strings.EqualStr(kindStr, "watermark") {
+		ev.Kind = topology.EvWatermark
+	} else {
+		return strView("{\"error\":\"unknown kind\"}\n"), false
+	}
+	if ts, ok := json.GetUint(body, "ts_ms"); ok {
+		ev.TsMs = ts
+	}
+	if fr, ok := json.GetUint(body, "from"); ok {
+		ev.From = fr
+	} else if acc, ok2 := json.GetUint(body, "account"); ok2 {
+		ev.From = acc
+	}
+	if to, ok := json.GetUint(body, "to"); ok {
+		ev.To = to
+	}
+	if amt, ok := json.GetInt(body, "amount"); ok {
+		ev.Amount = amt
+	} else if wt, ok2 := json.GetInt(body, "weight"); ok2 {
+		ev.Amount = wt
+	}
+
+	if err := w.AppendSync(sys, walPath, ev); err != nil {
+		return strView("{\"error\":\"wal append failed\"}\n"), false
+	}
+	pipe.Apply(ev, &evDelta)
+
+	jb.Reset()
+	jb.BeginObject()
+	jb.FieldBool("ok", true)
+	jb.FieldUint("wal_seq", u64(w.Journal.HeadSeq))
+	jb.FieldUint("expired_transfers", u64(evDelta.ExpiredTransfers))
+	jb.BeginArrayField("delta_alerts")
+	for i := usize(0); i < evDelta.AlertDeltas.Count; i++ {
+		e := evDelta.AlertDeltas.Entries[i]
+		jb.BeginObject()
+		jb.FieldUint("account", e.Key)
+		jb.FieldInt("weight", e.Weight)
+		jb.EndObject()
+	}
+	jb.EndArray()
+	jb.EndObject()
+	return jb.Bytes(), true
+}
+
+// Serve runs the single-binary HTTP/1.1 DBSP streaming server on `addr` (e.g. "127.0.0.1:8080").
+func Serve(io Stdio, net Net, sys Syscall, addr string, walPath string, pipe *topology.FraudPipeline, w *wal.EventWAL) error with Div, Unsafe {
+	ln := net.ListenTCP(addr)?
+	defer ln.Close()
+
+	var msg [256]byte
+	mn := formatTo(msg[:], "finc-streams listening on http://%s (wal=%s, recovered=%d, window=%dms)\n",
+		addr, walPath, u64(w.Journal.Count), pipe.WindowMs)
+	_ = io.WriteStdout(msg[:mn])
+
+	for {
+		conn, aerr := ln.Accept()
+		if aerr != nil {
+			continue
+		}
+		rn, rerr := conn.Read(reqBuf[:])
+		if rerr == nil && rn > 0 {
+			req := reqBuf[:rn]
+			if strings.HasPrefix(req, strView("GET /views")) {
+				_ = sendJSON(&conn, "200 OK", buildViewsJSON(pipe, w))
+			} else if strings.HasPrefix(req, strView("GET /health")) {
+				_ = sendJSON(&conn, "200 OK", strView("{\"ok\":true,\"engine\":\"finc-streams-dbsp\"}\n"))
+			} else if strings.HasPrefix(req, strView("POST /events")) {
+				body := req[:0]
+				if idx, found := strings.Index(req, strView("\r\n\r\n")); found {
+					body = req[idx+4:]
+				}
+				out, ok := handlePostEvent(sys, walPath, pipe, w, body)
+				if ok {
+					_ = sendJSON(&conn, "200 OK", out)
+				} else {
+					_ = sendJSON(&conn, "400 Bad Request", out)
+				}
+			} else {
+				_ = sendJSON(&conn, "404 Not Found", strView("{\"error\":\"use GET /views, GET /health, or POST /events\"}\n"))
+			}
+		}
+		_ = conn.Close()
+	}
+}

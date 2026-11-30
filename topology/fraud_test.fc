@@ -1,0 +1,34 @@
+package topology
+
+import "std/testing"
+
+func TestFraudPipelineIncrementalAndRetractions(t *testing.T) {
+	var pipe FraudPipeline
+	var delta StepDelta
+	pipe.Init(5000)
+
+	// 1. Sanction 10 (and whitelist 10 itself so alerts fire on downstream mules)
+	pipe.Apply(Event{Kind: EvSanction, From: 10, Amount: 1}, &delta)
+	pipe.Apply(Event{Kind: EvWhitelist, From: 10, Amount: 1}, &delta)
+	t.AssertEqUint(u64(pipe.ActiveAlerts.State.Len()), 0, "sanctioned root is whitelisted")
+
+	// 2. Transfers 10->20 ($500 at t=1000) and 20->30 ($450 at t=2000)
+	pipe.Apply(Event{Kind: EvTransfer, TsMs: 1000, From: 10, To: 20, Amount: 500}, &delta)
+	t.AssertEqInt(delta.AlertDeltas.Weight(20), 1, "account 20 alerted (+1)")
+	pipe.Apply(Event{Kind: EvTransfer, TsMs: 2000, From: 20, To: 30, Amount: 450}, &delta)
+	t.AssertEqInt(delta.AlertDeltas.Weight(30), 1, "account 30 alerted transitively (+1)")
+	t.AssertEqInt(pipe.WindowVolume.State.Weight(20), 500, "window volume(20)=500")
+	t.AssertEqInt(pipe.WindowVolume.State.Weight(30), 450, "window volume(30)=450")
+
+	// 3. Whitelist 20 -> 20 alert retracts (-1), but 30 stays tainted!
+	pipe.Apply(Event{Kind: EvWhitelist, From: 20, Amount: 1}, &delta)
+	t.AssertEqInt(delta.AlertDeltas.Weight(20), -1, "whitelisting 20 retracts alert (-1)")
+	t.Assert(pipe.ActiveAlerts.State.Has(30), "30 remains alerted")
+
+	// 4. Watermark advances to t=6000 -> 10->20 (t=1000) expires -> 30 alert AND volume(20) retract!
+	pipe.Apply(Event{Kind: EvWatermark, TsMs: 6000}, &delta)
+	t.AssertEqUint(u64(delta.ExpiredTransfers), 1, "1 transfer expired")
+	t.AssertEqInt(delta.AlertDeltas.Weight(30), -1, "30 alert retracted (-1) on window expiration")
+	t.AssertEqInt(pipe.WindowVolume.State.Weight(20), 0, "volume(20) retracted to 0")
+	t.AssertEqInt(pipe.WindowVolume.State.Weight(30), 450, "volume(30) still active inside window")
+}

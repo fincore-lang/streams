@@ -1,0 +1,145 @@
+// Package topology defines the 100% pure, Layer-2 Total DBSP Streaming Datalog
+// pipeline for real-time fraud ring & anomaly detection:
+//
+//   transfer(From, To)  <- SlidingWindow(windowMs)   // auto -1 on expiration!
+//   tainted(X)          :- sanctioned(X)
+//   tainted(Y)          :- tainted(X), transfer(X, Y)
+//   alert(Acc)          :- tainted(Acc), !whitelisted(Acc)
+//   volume(Acc)         =  incremental Z-Set sum of incoming transfer amounts
+//
+// Sealed `pure`: compiler (`E5004`) proves zero I/O, zero Net, zero FS, zero Div.
+package topology pure
+
+import "std/datalog"
+
+const (
+	EvTransfer  u8 = 1 // From -> To, Amount at TsMs
+	EvSanction  u8 = 2 // Acc (+1 add, -1 remove)
+	EvWhitelist u8 = 3 // Acc (+1 add, -1 remove)
+	EvWatermark u8 = 4 // Advance event-time watermark to TsMs
+
+	MaxAccounts usize = 128
+	MaxEdges    usize = 256
+)
+
+type Event struct {
+	Kind   u8
+	TsMs   u64
+	From   u64
+	To     u64
+	Amount i64 // signed Z-Set weight (+amount for transfer, +1/-1 for sanction/whitelist)
+}
+
+type StepDelta struct {
+	ExpiredTransfers usize
+	AlertDeltas      datalog.ZSet1[MaxAccounts, u64] // +1 new alert, -1 retracted alert
+}
+
+// FraudPipeline holds all materialized DBSP Z-Set views in fixed static memory (zero GC!).
+type FraudPipeline struct {
+	WindowMs       u64
+	Window         datalog.SlidingWindow2[MaxEdges, u64, u64]
+	WinAmounts     [MaxEdges]i64 // parallel amount array for windowed volume retraction
+	WinAmtTs       [MaxEdges]u64
+	WinAmtTo       [MaxEdges]u64
+	WinAmtCount    usize
+	Reach          datalog.IncReach[MaxAccounts, MaxEdges, u64]
+	AntiWhite      datalog.IncAntiJoin1[MaxAccounts, u64]
+	ActiveAlerts   datalog.Integral1[MaxAccounts, u64]
+	WindowVolume   datalog.Integral1[MaxAccounts, u64]
+	EventsApplied  u64
+	AlertsRaised   u64
+	AlertsCleared  u64
+
+	// Scratch delta buffers (reused across steps -> zero stack bloat!)
+	dSeeds   datalog.ZSet1[MaxAccounts, u64]
+	dEdges   datalog.ZSet2[MaxEdges, u64, u64]
+	dTainted datalog.ZSet1[MaxAccounts, u64]
+	dWhite   datalog.ZSet1[MaxAccounts, u64]
+	dVol     datalog.ZSet1[MaxAccounts, u64]
+}
+
+func (p *FraudPipeline) Init(windowMs u64) {
+	p.WindowMs = windowMs
+	p.Window.Reset()
+	p.WinAmtCount = 0
+	p.Reach.Reset()
+	p.AntiWhite.Reset()
+	p.ActiveAlerts.Reset()
+	p.WindowVolume.Reset()
+	p.EventsApplied = 0
+	p.AlertsRaised = 0
+	p.AlertsCleared = 0
+}
+
+func (p *FraudPipeline) expireVolume(nowMs u64) {
+	keep := usize(0)
+	for i := usize(0); i < p.WinAmtCount; i++ {
+		if p.WinAmtTs[i]+p.WindowMs <= nowMs {
+			_ = p.dVol.Add(p.WinAmtTo[i], -p.WinAmounts[i])
+		} else {
+			p.WinAmtTs[keep] = p.WinAmtTs[i]
+			p.WinAmtTo[keep] = p.WinAmtTo[i]
+			p.WinAmounts[keep] = p.WinAmounts[i]
+			keep++
+		}
+	}
+	p.WinAmtCount = keep
+}
+
+// Apply processes one streaming event incrementally through the DBSP Datalog
+// circuit and writes exact +/-1 alert deltas into `out`.
+func (p *FraudPipeline) Apply(ev Event, out *StepDelta) {
+	out.ExpiredTransfers = 0
+	out.AlertDeltas.Reset()
+	p.dSeeds.Reset()
+	p.dEdges.Reset()
+	p.dTainted.Reset()
+	p.dWhite.Reset()
+	p.dVol.Reset()
+
+	if ev.Kind == EvTransfer {
+		_ = p.Window.Insert(ev.TsMs, ev.From, ev.To, &p.dEdges)
+		if p.WinAmtCount < MaxEdges {
+			p.WinAmtTs[p.WinAmtCount] = ev.TsMs
+			p.WinAmtTo[p.WinAmtCount] = ev.To
+			p.WinAmounts[p.WinAmtCount] = ev.Amount
+			p.WinAmtCount++
+		}
+		_ = p.dVol.Add(ev.To, ev.Amount)
+		out.ExpiredTransfers = p.Window.AdvanceWatermark(ev.TsMs, p.WindowMs, &p.dEdges)
+		p.expireVolume(p.Window.Watermark)
+	} else if ev.Kind == EvSanction {
+		w := ev.Amount
+		if w == 0 {
+			w = 1
+		}
+		_ = p.dSeeds.Add(ev.From, w)
+	} else if ev.Kind == EvWhitelist {
+		w := ev.Amount
+		if w == 0 {
+			w = 1
+		}
+		_ = p.dWhite.Add(ev.From, w)
+	} else if ev.Kind == EvWatermark {
+		out.ExpiredTransfers = p.Window.AdvanceWatermark(ev.TsMs, p.WindowMs, &p.dEdges)
+		p.expireVolume(p.Window.Watermark)
+	}
+
+	// Incremental DBSP propagation:
+	//   tainted(X) :- sanctioned(X) | tainted(Y), transfer(Y, X)
+	//   alert(X)   :- tainted(X), !whitelisted(X)
+	p.Reach.Step(&p.dSeeds, &p.dEdges, &p.dTainted)
+	p.AntiWhite.Step(&p.dTainted, &p.dWhite, &out.AlertDeltas)
+	p.ActiveAlerts.Step(&out.AlertDeltas)
+	p.WindowVolume.Step(&p.dVol)
+	p.EventsApplied++
+
+	for i := usize(0); i < out.AlertDeltas.Count; i++ {
+		if out.AlertDeltas.Entries[i].Weight > 0 {
+			p.AlertsRaised++
+		} else if out.AlertDeltas.Entries[i].Weight < 0 {
+			p.AlertsCleared++
+		}
+	}
+}

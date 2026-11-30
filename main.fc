@@ -1,0 +1,134 @@
+// finc-streams — Zero-GC Incremental Streaming Datalog (DBSP) Engine
+// with O_APPEND + fdatasync(2) WAL crash recovery and live HTTP/JSON API.
+package main with Stdio, Env, FS, Net, Syscall, Clock, Div, Unsafe
+
+import (
+	"std/os"
+	"std/strings"
+	"github.com/rosenk/finc-streams/topology"
+	"github.com/rosenk/finc-streams/wal"
+	"github.com/rosenk/finc-streams/server"
+)
+
+var (
+	pipe  topology.FraudPipeline
+	evWal wal.EventWAL
+	delta topology.StepDelta
+)
+
+func runSelfTest(io Stdio, fs FS, sys Syscall) error with Unsafe {
+	testWal := "/tmp/finc_streams_selftest.wal"
+	// Clean start via atomic empty truncate (no Exec needed!)
+	_ = fs.WriteFile(testWal, strView(""))
+	pipe.Init(5000)
+	evWal.Reset()
+
+	// 1. Append 4 events with real O_APPEND + fdatasync(2)
+	e1 := topology.Event{Kind: topology.EvSanction, TsMs: 1000, From: 10, Amount: 1}
+	e2 := topology.Event{Kind: topology.EvWhitelist, TsMs: 1000, From: 10, Amount: 1}
+	e3 := topology.Event{Kind: topology.EvTransfer, TsMs: 1000, From: 10, To: 20, Amount: 500}
+	e4 := topology.Event{Kind: topology.EvTransfer, TsMs: 2000, From: 20, To: 30, Amount: 450}
+	evWal.AppendSync(sys, testWal, e1)?
+	pipe.Apply(e1, &delta)
+	evWal.AppendSync(sys, testWal, e2)?
+	pipe.Apply(e2, &delta)
+	evWal.AppendSync(sys, testWal, e3)?
+	pipe.Apply(e3, &delta)
+	evWal.AppendSync(sys, testWal, e4)?
+	pipe.Apply(e4, &delta)
+
+	// 2. Simulate crash mid-write: append 5 bytes of torn garbage directly to WAL
+	cap := os.Root(sys)
+	var garbage [5]byte
+	garbage[0] = 0xde
+	garbage[1] = 0xad
+	garbage[2] = 0xbe
+	garbage[3] = 0xef
+	garbage[4] = 0x42
+	cap.AppendSync(testWal, garbage[:])?
+
+	// 3. Restart: wipe pipeline in RAM and recover deterministically from WAL!
+	pipe.Init(5000)
+	rec, err := evWal.RecoverAndReplay(fs, testWal, &pipe)
+	if err != nil || rec != 4 {
+		return ErrIO
+	}
+	if !pipe.ActiveAlerts.State.Has(20) || !pipe.ActiveAlerts.State.Has(30) || pipe.ActiveAlerts.State.Has(10) {
+		return ErrIO
+	}
+
+	// 4. Advance watermark past 5000ms window -> automatic DBSP -1 retraction!
+	pipe.Apply(topology.Event{Kind: topology.EvWatermark, TsMs: 6000}, &delta)
+	if delta.ExpiredTransfers != 1 || delta.AlertDeltas.Weight(20) != -1 || delta.AlertDeltas.Weight(30) != -1 {
+		return ErrIO
+	}
+	if pipe.ActiveAlerts.State.Len() != 0 {
+		return ErrIO
+	}
+
+	var out [256]byte
+	n := formatTo(out[:], "finc-streams self-test: fsync_wal=ok torn_tail_recovered=%d alerts_retracted=2 active=%d\n",
+		u64(rec), u64(pipe.ActiveAlerts.State.Len()))
+	return io.WriteStdout(out[:n])
+}
+
+func runBench(io Stdio, clock Clock) error {
+	pipe.Init(60000)
+	pipe.Apply(topology.Event{Kind: topology.EvSanction, From: 1, Amount: 1}, &delta)
+	pipe.Apply(topology.Event{Kind: topology.EvWhitelist, From: 1, Amount: 1}, &delta)
+
+	const iters u64 = 50000
+	t0 := clock.Now()
+	for i := u64(0); i < iters; i++ {
+		ts := (i + 1) * 100
+		a := (i % 15) + 1
+		b := ((i + 1) % 15) + 2
+		pipe.Apply(topology.Event{Kind: topology.EvTransfer, TsMs: ts, From: a, To: b, Amount: 10}, &delta)
+	}
+	t1 := clock.Now()
+	var elapsedNs u64 = 1
+	if t1 > t0 {
+		elapsedNs = t1 - t0
+	}
+	var eps u64 = 0
+	if elapsedNs != 0 {
+		eps = (iters * 1_000_000_000) / elapsedNs
+	}
+	var out [256]byte
+	n := formatTo(out[:], "finc-streams bench: %d incremental DBSP events in %d ms (%d events/sec, alerts_raised=%d, cleared=%d)\n",
+		iters, elapsedNs/1_000_000, eps, pipe.AlertsRaised, pipe.AlertsCleared)
+	return io.WriteStdout(out[:n])
+}
+
+func main(io Stdio, env Env, fs FS, net Net, sys Syscall, clock Clock) error with Div, Unsafe {
+	addr := "127.0.0.1:8080"
+	walPath := "finc-streams.wal"
+	selfTest := false
+	benchMode := false
+
+	argc := env.ArgsCount()
+	for i := usize(1); i < argc; i++ {
+		arg := strView(env.Arg(i))
+		if strings.EqualStr(arg, "--test") || strings.EqualStr(arg, "-t") {
+			selfTest = true
+		} else if strings.EqualStr(arg, "--bench") {
+			benchMode = true
+		} else if len(arg) > 8 && strings.Equal(arg[:8], strView("--serve=")) {
+			addr = bytesToStr(arg[8:])
+		} else if len(arg) > 6 && strings.Equal(arg[:6], strView("--wal=")) {
+			walPath = bytesToStr(arg[6:])
+		}
+	}
+
+	if selfTest {
+		return runSelfTest(io, fs, sys)
+	}
+	if benchMode {
+		return runBench(io, clock)
+	}
+
+	pipe.Init(300000) // 5-minute sliding window
+	evWal.Reset()
+	_, _ = evWal.RecoverAndReplay(fs, walPath, &pipe)
+	return server.Serve(io, net, sys, addr, walPath, &pipe, &evWal)
+}

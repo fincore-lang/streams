@@ -1,0 +1,128 @@
+// Package wal implements a power-loss-safe O_APPEND + fdatasync(2) event WAL
+// for finc-streams using `std/durable` framing + `std/os` syscalls.
+//
+// Capability ceiling: `FS, Syscall, Unsafe` ONLY (zero Net, zero Exec, zero Div!).
+package wal with FS, Syscall, Unsafe
+
+import (
+	"std/os"
+	"std/durable"
+	"github.com/rosenk/finc-streams/topology"
+)
+
+const (
+	MaxEvents  usize = 2048
+	MaxPayBuf  usize = 65536
+	EventSize  usize = 25 // kind(1) + ts(8) + from(8) + to(8) -- plus amount(8) = 33 bytes
+	RecPaySize usize = 33
+)
+
+func putU64(dst []byte, off usize, v u64) {
+	dst[off+0] = byte(v & 0xff)
+	dst[off+1] = byte((v >> 8) & 0xff)
+	dst[off+2] = byte((v >> 16) & 0xff)
+	dst[off+3] = byte((v >> 24) & 0xff)
+	dst[off+4] = byte((v >> 32) & 0xff)
+	dst[off+5] = byte((v >> 40) & 0xff)
+	dst[off+6] = byte((v >> 48) & 0xff)
+	dst[off+7] = byte((v >> 56) & 0xff)
+}
+
+func getU64(src const []byte, off usize) u64 {
+	return u64(src[off+0]) | (u64(src[off+1]) << 8) | (u64(src[off+2]) << 16) | (u64(src[off+3]) << 24) |
+		(u64(src[off+4]) << 32) | (u64(src[off+5]) << 40) | (u64(src[off+6]) << 48) | (u64(src[off+7]) << 56)
+}
+
+func encodeEvent(ev topology.Event, dst []byte) usize {
+	dst[0] = ev.Kind
+	putU64(dst, 1, ev.TsMs)
+	putU64(dst, 9, ev.From)
+	putU64(dst, 17, ev.To)
+	putU64(dst, 25, u64(ev.Amount))
+	return RecPaySize
+}
+
+func decodeEvent(src const []byte) (topology.Event, bool) {
+	var ev topology.Event
+	if len(src) < RecPaySize {
+		return ev, false
+	}
+	ev.Kind = src[0]
+	ev.TsMs = getU64(src, 1)
+	ev.From = getU64(src, 9)
+	ev.To = getU64(src, 17)
+	ev.Amount = i64(getU64(src, 25))
+	return ev, true
+}
+
+// EventWAL manages an append-only fdatasync-durable event log with idempotent recovery.
+type EventWAL struct {
+	Journal       durable.Journal[MaxEvents, MaxPayBuf]
+	Cur           durable.Cursor[MaxEvents]
+	HeaderWritten bool
+	FsyncCount    u64
+	readBuf       [196608]byte
+}
+
+func (w *EventWAL) Reset() {
+	w.Journal.Reset()
+	w.Cur.Reset()
+	w.HeaderWritten = false
+	w.FsyncCount = 0
+}
+
+// AppendSync commits `ev` to the in-memory journal and durably appends ONLY the
+// new record to `path` via Linux O_APPEND + fdatasync(2) (O(1) I/O per event!).
+func (w *EventWAL) AppendSync(sys Syscall, path string, ev topology.Event) error with Unsafe {
+	cap := os.Root(sys)
+	if !w.HeaderWritten && w.Journal.Count == 0 {
+		var hdr [8]byte
+		hn := durable.EncodeWALHeader(hdr[:])
+		cap.AppendSync(path, hdr[:hn])?
+		w.HeaderWritten = true
+	}
+	var pay [RecPaySize]byte
+	_ = encodeEvent(ev, pay[:])
+	if !w.Journal.CommitBytes(&w.Cur, durable.EntryStepBytes, "ev", pay[:]) {
+		return ErrIO
+	}
+	var recBuf [128]byte
+	rn := w.Journal.EncodeRecord(w.Journal.Count-1, recBuf[:])
+	if rn == 0 {
+		return ErrIO
+	}
+	cap.AppendSync(path, recBuf[:rn])?
+	w.FsyncCount++
+	return nil
+}
+
+// RecoverAndReplay loads `path` from disk, discards any torn trailing bytes
+// from a prior crash, and deterministically replays all intact events through `pipe`.
+func (w *EventWAL) RecoverAndReplay(fs FS, path string, pipe *topology.FraudPipeline) (usize, error) {
+	w.Reset()
+	n, err := fs.ReadFileInto(path, w.readBuf[:])
+	if err != nil {
+		return 0, err
+	}
+	cnt, ok := w.Journal.DecodeWAL(w.readBuf[:n])
+	if !ok {
+		return 0, ErrIO
+	}
+	w.HeaderWritten = true
+	w.Journal.StartReplay(&w.Cur, w.Journal.HeadSeq)
+
+	var pay [RecPaySize]byte
+	var delta topology.StepDelta
+	replayed := usize(0)
+	for i := usize(0); i < cnt; i++ {
+		pl, rok := w.Journal.NextReplayBytes(&w.Cur, durable.EntryStepBytes, "ev", pay[:])
+		if !rok || pl < RecPaySize {
+			break
+		}
+		if ev, eok := decodeEvent(pay[:pl]); eok {
+			pipe.Apply(ev, &delta)
+			replayed++
+		}
+	}
+	return replayed, nil
+}
