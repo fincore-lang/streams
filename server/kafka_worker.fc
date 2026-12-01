@@ -9,7 +9,7 @@ import (
 	"std/strings"
 	"github.com/fincore-lang/streams/topology"
 	"github.com/fincore-lang/streams/wal"
-	"github.com/fincore-lang/streams/kafka"
+	"github.com/fincore-lang/kafka"
 )
 
 const MaxDeltaLog usize = 32

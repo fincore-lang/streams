@@ -9,7 +9,6 @@ build:
 test: build
 	./bin/finc-streams --test
 	$(FINC) test ./topology
-	$(FINC) test ./kafka
 
 bench: build
 	./bin/finc-streams --bench
