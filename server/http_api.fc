@@ -8,8 +8,8 @@ import (
 	"std/chan"
 	"std/json"
 	"std/strings"
-	"github.com/rosenk/finc-streams/topology"
-	"github.com/rosenk/finc-streams/wal"
+	"github.com/fincore-lang/finc-streams/topology"
+	"github.com/fincore-lang/finc-streams/wal"
 )
 
 const (

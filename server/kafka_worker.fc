@@ -7,9 +7,9 @@ package server with Net, Listener, Stdio, Syscall, Clock, Div, Unsafe
 import (
 	"std/json"
 	"std/strings"
-	"github.com/rosenk/finc-streams/topology"
-	"github.com/rosenk/finc-streams/wal"
-	"github.com/rosenk/finc-streams/kafka"
+	"github.com/fincore-lang/finc-streams/topology"
+	"github.com/fincore-lang/finc-streams/wal"
+	"github.com/fincore-lang/finc-streams/kafka"
 )
 
 const MaxDeltaLog usize = 32

@@ -5,9 +5,9 @@ package main with Stdio, Env, FS, Net, Syscall, Clock, Div, Unsafe
 import (
 	"std/os"
 	"std/strings"
-	"github.com/rosenk/finc-streams/topology"
-	"github.com/rosenk/finc-streams/wal"
-	"github.com/rosenk/finc-streams/server"
+	"github.com/fincore-lang/finc-streams/topology"
+	"github.com/fincore-lang/finc-streams/wal"
+	"github.com/fincore-lang/finc-streams/server"
 )
 
 var (
