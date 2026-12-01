@@ -7,7 +7,7 @@ package wal with FS, Syscall, Unsafe
 import (
 	"std/os"
 	"std/durable"
-	"github.com/fincore-lang/finc-streams/topology"
+	"github.com/fincore-lang/streams/topology"
 )
 
 const (

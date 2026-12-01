@@ -1,3 +1,3 @@
-module github.com/fincore-lang/finc-streams
+module github.com/fincore-lang/streams
 
 finc 0.13.0
