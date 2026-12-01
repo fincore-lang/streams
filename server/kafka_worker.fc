@@ -22,41 +22,38 @@ type DeltaLogEntry struct {
 }
 
 type KafkaBridge struct {
-	Enabled   bool
-	Broker    string
-	InTopic   string
-	OutTopic  string
-	Partition i32
-	Offset    i64
-	Connected bool
+	Enabled       bool
+	Broker        string
+	InTopic       string
+	OutTopic      string
+	Partition     i32
+	Offset        i64
+	Connected     bool
+	cli           kafka.Client
+	batch         kafka.FetchBatch
+	stepDelta     topology.StepDelta
+	parsedEvs     [kafka.MaxFetchedRecs]topology.Event
+	parsedValid   [kafka.MaxFetchedRecs]bool
+	parsedOffsets [kafka.MaxFetchedRecs]i64
+	deltaLog      [MaxDeltaLog]DeltaLogEntry
+	deltaLogCount usize
 }
 
-var (
-	kCli           kafka.Client
-	kBatch         kafka.FetchBatch
-	kStepDelta     topology.StepDelta
-	kParsedEvs     [kafka.MaxFetchedRecs]topology.Event
-	kParsedValid   [kafka.MaxFetchedRecs]bool
-	kParsedOffsets [kafka.MaxFetchedRecs]i64
-	deltaLog       [MaxDeltaLog]DeltaLogEntry
-	deltaLogCount  usize
-)
-
-func recordDeltaEntry(seq u64, account u64, weight i64, watermarkMs u64) {
-	if deltaLogCount < MaxDeltaLog {
-		deltaLog[deltaLogCount] = DeltaLogEntry{
+func (b *KafkaBridge) recordDeltaEntry(seq u64, account u64, weight i64, watermarkMs u64) {
+	if b.deltaLogCount < MaxDeltaLog {
+		b.deltaLog[b.deltaLogCount] = DeltaLogEntry{
 			Seq:         seq,
 			Account:     account,
 			Weight:      weight,
 			WatermarkMs: watermarkMs,
 		}
-		deltaLogCount++
+		b.deltaLogCount++
 		return
 	}
 	for i := usize(1); i < MaxDeltaLog; i++ {
-		deltaLog[i-1] = deltaLog[i]
+		b.deltaLog[i-1] = b.deltaLog[i]
 	}
-	deltaLog[MaxDeltaLog-1] = DeltaLogEntry{
+	b.deltaLog[MaxDeltaLog-1] = DeltaLogEntry{
 		Seq:         seq,
 		Account:     account,
 		Weight:      weight,
@@ -64,10 +61,10 @@ func recordDeltaEntry(seq u64, account u64, weight i64, watermarkMs u64) {
 	}
 }
 
-func recordStepDeltas(seq u64, watermarkMs u64, d const *topology.StepDelta) {
+func (b *KafkaBridge) recordStepDeltas(seq u64, watermarkMs u64, d const *topology.StepDelta) {
 	for i := usize(0); i < d.AlertDeltas.Count; i++ {
 		e := d.AlertDeltas.Entries[i]
-		recordDeltaEntry(seq, e.Key, e.Weight, watermarkMs)
+		b.recordDeltaEntry(seq, e.Key, e.Weight, watermarkMs)
 	}
 }
 
@@ -108,7 +105,8 @@ func parseEventJSON(body const []byte) (topology.Event, bool) {
 }
 
 func (b *KafkaBridge) Init(broker string, inTopic string, outTopic string, partition i32, startOffset i64) {
-	kCli.Init()
+	b.cli.Init()
+	b.deltaLogCount = 0
 	b.Enabled = len(broker) > 0
 	b.Broker = broker
 	b.InTopic = inTopic
@@ -129,7 +127,7 @@ func (b *KafkaBridge) ProduceInput(net Net, key const []byte, val const []byte) 
 		return derr
 	}
 	defer conn.Close()
-	_, perr := kCli.Produce(&conn, b.InTopic, b.Partition, key, val)
+	_, perr := b.cli.Produce(&conn, b.InTopic, b.Partition, key, val)
 	if perr != nil {
 		b.Connected = false
 		return perr
@@ -146,7 +144,7 @@ func (b *KafkaBridge) emitAlertDeltasOn(conn *Conn, watermarkMs u64, d const *to
 		var vbuf [160]byte
 		vn := formatTo(vbuf[:], "{\"account\":%d,\"weight\":%d,\"watermark_ms\":%d}",
 			ae.Key, ae.Weight, watermarkMs)
-		_, _ = kCli.Produce(conn, b.OutTopic, b.Partition, kbuf[:kn], vbuf[:vn])
+		_, _ = b.cli.Produce(conn, b.OutTopic, b.Partition, kbuf[:kn], vbuf[:vn])
 	}
 }
 
@@ -161,39 +159,39 @@ func (b *KafkaBridge) drainOnConn(
 ) (usize, error) with Div, Unsafe {
 	lastDelta.ExpiredTransfers = 0
 	lastDelta.AlertDeltas.Reset()
-	rxLen, err := kCli.Fetch(conn, b.InTopic, b.Partition, b.Offset, maxWaitMs, &kBatch)
+	rxLen, err := b.cli.Fetch(conn, b.InTopic, b.Partition, b.Offset, maxWaitMs, &b.batch)
 	if err != nil {
 		b.Connected = false
 		return 0, err
 	}
 	b.Connected = true
-	if rxLen == 0 || kBatch.Count == 0 {
+	if rxLen == 0 || b.batch.Count == 0 {
 		return 0, nil
 	}
-	count := kBatch.Count
+	count := b.batch.Count
 	for i := usize(0); i < count; i++ {
-		rec := kBatch.Recs[i]
-		kParsedOffsets[i] = rec.Offset
-		val := kCli.RxBuf[usize(rec.ValOff) : usize(rec.ValOff+rec.ValLen)]
+		rec := b.batch.Recs[i]
+		b.parsedOffsets[i] = rec.Offset
+		val := b.cli.RxBuf[usize(rec.ValOff) : usize(rec.ValOff+rec.ValLen)]
 		ev, ok := parseEventJSON(val)
-		kParsedEvs[i] = ev
-		kParsedValid[i] = ok
+		b.parsedEvs[i] = ev
+		b.parsedValid[i] = ok
 	}
 	applied := usize(0)
 	for i := usize(0); i < count; i++ {
-		if kParsedOffsets[i] < b.Offset {
+		if b.parsedOffsets[i] < b.Offset {
 			continue
 		}
-		if kParsedValid[i] {
-			w.AppendSync(sys, walPath, kParsedEvs[i])?
-			pipe.Apply(kParsedEvs[i], &kStepDelta)
-			recordStepDeltas(u64(w.Journal.HeadSeq), pipe.Window.Watermark, &kStepDelta)
-			b.emitAlertDeltasOn(conn, pipe.Window.Watermark, &kStepDelta)
-			lastDelta.ExpiredTransfers += kStepDelta.ExpiredTransfers
-			_ = lastDelta.AlertDeltas.AddSet(&kStepDelta.AlertDeltas)
+		if b.parsedValid[i] {
+			w.AppendSync(sys, walPath, b.parsedEvs[i])?
+			pipe.Apply(b.parsedEvs[i], &b.stepDelta)
+			b.recordStepDeltas(u64(w.Journal.HeadSeq), pipe.Window.Watermark, &b.stepDelta)
+			b.emitAlertDeltasOn(conn, pipe.Window.Watermark, &b.stepDelta)
+			lastDelta.ExpiredTransfers += b.stepDelta.ExpiredTransfers
+			_ = lastDelta.AlertDeltas.AddSet(&b.stepDelta.AlertDeltas)
 			applied++
 		}
-		b.Offset = kParsedOffsets[i] + 1
+		b.Offset = b.parsedOffsets[i] + 1
 	}
 	return applied, nil
 }
@@ -237,6 +235,7 @@ func RunKafkaStream(io Stdio, net Net, sys Syscall, broker string, inTopic strin
 		broker, inTopic, u64(partition), u64(bridge.Offset), outTopic)
 	_ = io.WriteStdout(msg[:mn])
 
+	var evDelta topology.StepDelta
 	for {
 		_, err := bridge.drainOnConn(&conn, sys, walPath, pipe, w, 250, &evDelta)
 		if err != nil {

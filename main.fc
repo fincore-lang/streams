@@ -10,13 +10,10 @@ import (
 	"github.com/fincore-lang/streams/server"
 )
 
-var (
-	pipe  topology.FraudPipeline
-	evWal wal.EventWAL
-	delta topology.StepDelta
-)
-
 func runSelfTest(io Stdio, fs FS, sys Syscall) error with Unsafe {
+	var pipe topology.FraudPipeline
+	var evWal wal.EventWAL
+	var delta topology.StepDelta
 	testWal := "/tmp/finc_streams_selftest.wal"
 	// Clean start via atomic empty truncate (no Exec needed!)
 	_ = fs.WriteFile(testWal, strView(""))
@@ -73,6 +70,8 @@ func runSelfTest(io Stdio, fs FS, sys Syscall) error with Unsafe {
 }
 
 func runBench(io Stdio, clock Clock) error {
+	var pipe topology.FraudPipeline
+	var delta topology.StepDelta
 	pipe.Init(60000)
 	pipe.Apply(topology.Event{Kind: topology.EvSanction, From: 1, Amount: 1}, &delta)
 	pipe.Apply(topology.Event{Kind: topology.EvWhitelist, From: 1, Amount: 1}, &delta)
@@ -139,6 +138,8 @@ func main(io Stdio, env Env, fs FS, net Net, sys Syscall, clock Clock) error wit
 		return runBench(io, clock)
 	}
 
+	var pipe topology.FraudPipeline
+	var evWal wal.EventWAL
 	pipe.Init(300000) // 5-minute sliding window
 	evWal.Reset()
 	_, _ = evWal.RecoverAndReplay(fs, walPath, &pipe)

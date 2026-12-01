@@ -31,11 +31,6 @@ type HttpResp struct {
 	Data [4096]byte
 }
 
-var (
-	jb      json.Builder[4096]
-	evDelta topology.StepDelta
-)
-
 func writeAll(conn *Conn, data const []byte) error with Div {
 	for rem := data; len(rem) > 0; {
 		n := (*conn).Write(rem)?
@@ -113,7 +108,7 @@ func readHTTPRequest(conn *Conn, buf []byte) usize with Div {
 	return total
 }
 
-func buildViewsJSON(pipe const *topology.FraudPipeline, w const *wal.EventWAL, bridge const *KafkaBridge) const []byte {
+func buildViewsJSON(jb *json.Builder[4096], pipe const *topology.FraudPipeline, w const *wal.EventWAL, bridge const *KafkaBridge) const []byte {
 	jb.Reset()
 	jb.BeginObject()
 	jb.FieldUint("events_applied", pipe.EventsApplied)
@@ -186,8 +181,8 @@ func buildViewsJSON(pipe const *topology.FraudPipeline, w const *wal.EventWAL, b
 	jb.EndArray()
 
 	jb.BeginArrayField("recent_deltas")
-	for i := usize(0); i < deltaLogCount; i++ {
-		d := deltaLog[i]
+	for i := usize(0); i < bridge.deltaLogCount; i++ {
+		d := bridge.deltaLog[i]
 		jb.BeginObject()
 		jb.FieldUint("seq", d.Seq)
 		jb.FieldUint("account", d.Account)
@@ -201,7 +196,7 @@ func buildViewsJSON(pipe const *topology.FraudPipeline, w const *wal.EventWAL, b
 	return jb.Bytes()
 }
 
-func handlePostEvent(net Net, sys Syscall, walPath string, pipe *topology.FraudPipeline, w *wal.EventWAL, bridge *KafkaBridge, body const []byte) (const []byte, bool) with Div, Unsafe {
+func handlePostEvent(jb *json.Builder[4096], evDelta *topology.StepDelta, net Net, sys Syscall, walPath string, pipe *topology.FraudPipeline, w *wal.EventWAL, bridge *KafkaBridge, body const []byte) (const []byte, bool) with Div, Unsafe {
 	ev, ok := parseEventJSON(body)
 	if !ok {
 		return strView("{\"error\":\"invalid event JSON (need kind: transfer|sanction|whitelist|watermark)\"}\n"), false
@@ -212,15 +207,15 @@ func handlePostEvent(net Net, sys Syscall, walPath string, pipe *topology.FraudP
 		if err := bridge.ProduceInput(net, kindKey, body); err != nil {
 			return strView("{\"error\":\"kafka broker produce failed\"}\n"), false
 		}
-		if _, err := bridge.DrainOnce(net, sys, walPath, pipe, w, 100, &evDelta); err != nil {
+		if _, err := bridge.DrainOnce(net, sys, walPath, pipe, w, 100, evDelta); err != nil {
 			return strView("{\"error\":\"kafka broker drain failed\"}\n"), false
 		}
 	} else {
 		if err := w.AppendSync(sys, walPath, ev); err != nil {
 			return strView("{\"error\":\"wal append failed\"}\n"), false
 		}
-		pipe.Apply(ev, &evDelta)
-		recordStepDeltas(u64(w.Journal.HeadSeq), pipe.Window.Watermark, &evDelta)
+		pipe.Apply(ev, evDelta)
+		bridge.recordStepDeltas(u64(w.Journal.HeadSeq), pipe.Window.Watermark, evDelta)
 	}
 
 	jb.Reset()
@@ -348,6 +343,8 @@ func Serve(io Stdio, net Net, sys Syscall, clock Clock, addr string, walPath str
 			serveHTTPLoop(ln, clock, pReq, pResp)
 		})
 
+		var jb json.Builder[4096]
+		var evDelta topology.StepDelta
 		pollTick := chan.NewTicker(clock, 50_000_000) // 50ms autonomous background Kafka drain!
 		for {
 			select {
@@ -356,10 +353,10 @@ func Serve(io Stdio, net Net, sys Syscall, clock Clock, addr string, walPath str
 					break
 				}
 				if req.Kind == ReqViews {
-					out := buildViewsJSON(pipe, w, bridge)
+					out := buildViewsJSON(&jb, pipe, w, bridge)
 					_ = respCh.Send(makeResp(true, out))
 				} else if req.Kind == ReqPost {
-					out, okP := handlePostEvent(net, sys, walPath, pipe, w, bridge, req.Body[:req.BodyLen])
+					out, okP := handlePostEvent(&jb, &evDelta, net, sys, walPath, pipe, w, bridge, req.Body[:req.BodyLen])
 					_ = respCh.Send(makeResp(okP, out))
 				}
 			case <-pollTick:
