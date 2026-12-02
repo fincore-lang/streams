@@ -37,3 +37,26 @@ func TestFraudPipelineIncrementalAndRetractions(t *testing.T) {
 	pipe.Apply(Event{Kind: EvTransfer, TsMs: 6500, From: 40, To: 50, Amount: 1200}, &delta)
 	t.Assert(pipe.VolumeSpike && pipe.SpikesDetected == 1, "rolling avg spike detected via std/flow |>")
 }
+
+func TestFirstClassDatalogPureGuardsAndNeuroSymbolicCalibration(t *testing.T) {
+	seeds := [1]u64{10}
+	transfers := [3]BatchTransfer{
+			BatchTransfer{From: 10, To: 101, Amount: 1000}, // passes >=500, whitelisted -> suppressed
+			BatchTransfer{From: 101, To: 202, Amount: 900}, // passes >=500, >=100 -> ALERT!
+			BatchTransfer{From: 101, To: 303, Amount: 200}, // filtered by HighValueMinAmount!
+	}
+	white := [1]u64{101}
+	var alerts [MaxAccounts]u64
+	nAlerts := EvaluateHighValueAlerts(seeds[:], transfers[:], white[:], alerts[:])
+	t.AssertEqUint(u64(nAlerts), 1, "only account 202 passes pure guards & negation")
+	t.AssertEqUint(alerts[0], 202, "account 202 alerted")
+
+	// Reverse-mode MIR `grad` calibrates first-class `datalog[f64, 4]` rule weights to target risk 0.80!
+	wHop, wDir := CalibrateFraudWeights(0.2, 0.1)
+	score := FraudRiskScore(wHop, wDir)
+	diff := score - 0.80
+	if diff < 0.0 {
+		diff = -diff
+	}
+	t.Assert(diff < 1e-4, "calibrated neuro-symbolic datalog risk converges to 0.80")
+}

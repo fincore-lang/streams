@@ -11,6 +11,7 @@
 package topology pure
 
 import (
+	"std/ad"
 	"std/datalog"
 	"std/flow"
 )
@@ -192,4 +193,78 @@ func (p *FraudPipeline) Apply(ev Event, out *StepDelta) {
 			p.AlertsCleared++
 		}
 	}
+}
+
+// ---------------------------------------------------------------------------
+// First-Class Native `datalog` Batch Analysis & Neuro-Symbolic Risk Calibration
+//
+// Zero external strings — real FinCore `pure` guards, constants, LSP/finc query
+// symbol visibility, stratified negation, and reverse-mode `grad` calibration!
+
+const HighValueMinAmount i64 = 500
+
+type BatchTransfer struct {
+	From   u64
+	To     u64
+	Amount i64
+}
+
+func isSuspiciousAccount(acc u64) bool {
+	return acc >= 100
+}
+
+// EvaluateHighValueAlerts runs a first-class stratified `datalog` block with
+// real FinCore `pure` guards (`amt >= HighValueMinAmount`, `isSuspiciousAccount`)
+// and writes every alerted account directly into `out` (returning count, zero GC!).
+func EvaluateHighValueAlerts(
+	sanctioned const []u64,
+	transfers const []BatchTransfer,
+	whitelisted const []u64,
+	out []u64,
+) usize {
+	return datalog[256] {
+		sanctioned(x)     <- sanctioned
+		transfer(f, t, a) <- for e in transfers { (e.From, e.To, e.Amount) }
+		whitelisted(x)    <- whitelisted
+
+		tainted(x) :- sanctioned(x).
+		tainted(y) :- tainted(x), transfer(x, y, amt), amt >= HighValueMinAmount.
+		alert(acc) :- tainted(acc), !whitelisted(acc), isSuspiciousAccount(acc).
+
+		emit alert -> out
+	}
+}
+
+// FraudRiskScore computes multi-hop risk through a first-class differentiable
+// `datalog[f64, 4]` block (`risk(3) = wDirect + wHop^2`).
+func FraudRiskScore(wHop f64, wDirect f64) f64 {
+	return datalog[f64, 4] {
+		seed(1)    = 1.0.
+		edge(1, 2) = wHop.
+		edge(2, 3) = wHop.
+		edge(1, 3) = wDirect.
+
+		risk(x) :- seed(x).
+		risk(y) :- risk(x), edge(x, y).
+
+		query risk(3)
+	}
+}
+
+func fraudCalibrationLoss(wHop f64, wDirect f64) f64 {
+	diff := FraudRiskScore(wHop, wDirect) - 0.80
+	return diff * diff
+}
+
+// CalibrateFraudWeights trains `(wHop, wDirect)` via reverse-mode MIR `grad`
+// directly through `datalog[f64, 4]` using zero-GC Adam2 in microseconds!
+func CalibrateFraudWeights(initHop f64, initDir f64) (f64, f64) {
+	opt := ad.NewAdam2(0.02)
+	wHop := initHop
+	wDir := initDir
+	for step := u32(0); step < 250; step++ {
+		gHop, gDir := grad(fraudCalibrationLoss, wHop, wDir)
+		wHop, wDir = opt.Step(wHop, wDir, gHop, gDir)
+	}
+	return wHop, wDir
 }
