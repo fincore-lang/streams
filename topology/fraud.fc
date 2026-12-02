@@ -15,6 +15,14 @@ import (
 	"std/flow"
 )
 
+// Comptime-parsed, stratified Datalog schema & zero-overhead operator plan
+// compiled directly from `fraud.dl` with zero external code generation!
+const fraudDL = embed("fraud.dl")
+const FraudPlan = datalog.Compile(fraudDL)
+
+type TransferTuple = El(datalog.Relation(fraudDL, "transfer"))
+type AlertTuple = El(datalog.Relation(fraudDL, "alert"))
+
 type EventKind enum u8 {
 	None      = 0
 	Transfer  = 1 // From -> To, Amount at TsMs
@@ -164,11 +172,15 @@ func (p *FraudPipeline) Apply(ev Event, out *StepDelta) {
 		}
 	}
 
-	// Incremental DBSP propagation:
-	//   tainted(X) :- sanctioned(X) | tainted(Y), transfer(Y, X)
-	//   alert(X)   :- tainted(X), !whitelisted(X)
-	p.Reach.Step(&p.dSeeds, &p.dEdges, &p.dTainted)
-	p.AntiWhite.Step(&p.dTainted, &p.dWhite, &out.AlertDeltas)
+	// Incremental DBSP propagation driven directly by `FraudPlan` (compiled from
+	// `fraud.dl` at compile time and 100% unrolled via `comptime for`!):
+	comptime for opIdx := range FraudPlan.OpCount {
+		if FraudPlan.OpKindAt(opIdx) == datalog.OpReach {
+			p.Reach.Step(&p.dSeeds, &p.dEdges, &p.dTainted)
+		} else if FraudPlan.OpKindAt(opIdx) == datalog.OpAntiJoin {
+			p.AntiWhite.Step(&p.dTainted, &p.dWhite, &out.AlertDeltas)
+		}
+	}
 	p.ActiveAlerts.Step(&out.AlertDeltas)
 	p.WindowVolume.Step(&p.dVol)
 	p.EventsApplied++

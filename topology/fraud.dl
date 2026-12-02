@@ -1,0 +1,16 @@
+// Declarative Streaming Datalog Fraud Detection Rules (streams/topology/fraud.dl).
+//
+// Embedded and compiled at compile time by `std/datalog.Compile` (zero codegen,
+// zero runtime parser, compile-time stratification & arity verification!):
+//   - `transfer` slides over a 60s event-time window with automatic -1 retractions
+//   - `tainted` computes incremental multi-hop reachability from `sanctioned`
+//   - `alert` applies stratified negation `!whitelisted` (stratum 1)
+
+input transfer(from: u64, to: u64) window(60000)
+input sanctioned(acc: u64)
+input whitelisted(acc: u64)
+output alert(acc: u64)
+
+tainted(x) :- sanctioned(x).
+tainted(y) :- tainted(x), transfer(x, y).
+alert(x)   :- tainted(x), !whitelisted(x).
