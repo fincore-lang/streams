@@ -34,7 +34,7 @@ func getU64(src const []byte, off usize) u64 {
 }
 
 func encodeEvent(ev topology.Event, dst []byte) usize {
-	dst[0] = ev.Kind
+	dst[0] = u8(ev.Kind)
 	putU64(dst, 1, ev.TsMs)
 	putU64(dst, 9, ev.From)
 	putU64(dst, 17, ev.To)
@@ -47,7 +47,7 @@ func decodeEvent(src const []byte) (topology.Event, bool) {
 	if len(src) < RecPaySize {
 		return ev, false
 	}
-	ev.Kind = src[0]
+	ev.Kind = topology.EventKind(src[0])
 	ev.TsMs = getU64(src, 1)
 	ev.From = getU64(src, 9)
 	ev.To = getU64(src, 17)

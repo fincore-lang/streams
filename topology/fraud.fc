@@ -15,18 +15,26 @@ import (
 	"std/flow"
 )
 
+type EventKind enum u8 {
+	None      = 0
+	Transfer  = 1 // From -> To, Amount at TsMs
+	Sanction  = 2 // Acc (+1 add, -1 remove)
+	Whitelist = 3 // Acc (+1 add, -1 remove)
+	Watermark = 4 // Advance event-time watermark to TsMs
+}
+
 const (
-	EvTransfer  u8 = 1 // From -> To, Amount at TsMs
-	EvSanction  u8 = 2 // Acc (+1 add, -1 remove)
-	EvWhitelist u8 = 3 // Acc (+1 add, -1 remove)
-	EvWatermark u8 = 4 // Advance event-time watermark to TsMs
+	EvTransfer  = EventKind.Transfer
+	EvSanction  = EventKind.Sanction
+	EvWhitelist = EventKind.Whitelist
+	EvWatermark = EventKind.Watermark
 
 	MaxAccounts usize = 128
 	MaxEdges    usize = 256
 )
 
 type Event struct {
-	Kind   u8
+	Kind   EventKind
 	TsMs   u64
 	From   u64
 	To     u64
@@ -91,7 +99,7 @@ func (p *FraudPipeline) Init(windowMs u64) {
 
 func (p *FraudPipeline) expireVolume(nowMs u64) {
 	keep := usize(0)
-	for i := usize(0); i < p.WinAmtCount; i++ {
+	for i := range p.WinAmtCount {
 		if p.WinAmtTs[i]+p.WindowMs <= nowMs {
 			_ = p.dVol.Add(p.WinAmtTo[i], -p.WinAmounts[i])
 		} else {
@@ -115,39 +123,45 @@ func (p *FraudPipeline) Apply(ev Event, out *StepDelta) {
 	p.dWhite.Reset()
 	p.dVol.Reset()
 
-	if ev.Kind == EvTransfer {
-		_ = p.Window.Insert(ev.TsMs, ev.From, ev.To, &p.dEdges)
-		if p.WinAmtCount < MaxEdges {
-			p.WinAmtTs[p.WinAmtCount] = ev.TsMs
-			p.WinAmtTo[p.WinAmtCount] = ev.To
-			p.WinAmounts[p.WinAmtCount] = ev.Amount
-			p.WinAmtCount++
+	match ev.Kind {
+		EventKind.None -> {}
+		EventKind.Transfer -> {
+			_ = p.Window.Insert(ev.TsMs, ev.From, ev.To, &p.dEdges)
+			if p.WinAmtCount < MaxEdges {
+				p.WinAmtTs[p.WinAmtCount] = ev.TsMs
+				p.WinAmtTo[p.WinAmtCount] = ev.To
+				p.WinAmounts[p.WinAmtCount] = ev.Amount
+				p.WinAmtCount++
+			}
+			_ = p.dVol.Add(ev.To, ev.Amount)
+			out.ExpiredTransfers = p.Window.AdvanceWatermark(ev.TsMs, p.WindowMs, &p.dEdges)
+			p.expireVolume(p.Window.Watermark)
+			// Pure synchronous dataflow pipeline via `|>`: WindowAvg -> Hysteresis -> RisingEdge
+			avg := ev.Amount |> p.AmtWin.StepAvg
+			p.RollingAvgAmt = avg
+			p.VolumeSpike = avg |> p.SpikeTrig.Step
+			if p.VolumeSpike |> p.SpikeEdge.Step {
+				p.SpikesDetected++
+			}
 		}
-		_ = p.dVol.Add(ev.To, ev.Amount)
-		out.ExpiredTransfers = p.Window.AdvanceWatermark(ev.TsMs, p.WindowMs, &p.dEdges)
-		p.expireVolume(p.Window.Watermark)
-		// Pure synchronous dataflow pipeline via `|>`: WindowAvg -> Hysteresis -> RisingEdge
-		avg := ev.Amount |> p.AmtWin.StepAvg
-		p.RollingAvgAmt = avg
-		p.VolumeSpike = avg |> p.SpikeTrig.Step
-		if p.VolumeSpike |> p.SpikeEdge.Step {
-			p.SpikesDetected++
+		EventKind.Sanction -> {
+			w := ev.Amount
+			if w == 0 {
+				w = 1
+			}
+			_ = p.dSeeds.Add(ev.From, w)
 		}
-	} else if ev.Kind == EvSanction {
-		w := ev.Amount
-		if w == 0 {
-			w = 1
+		EventKind.Whitelist -> {
+			w := ev.Amount
+			if w == 0 {
+				w = 1
+			}
+			_ = p.dWhite.Add(ev.From, w)
 		}
-		_ = p.dSeeds.Add(ev.From, w)
-	} else if ev.Kind == EvWhitelist {
-		w := ev.Amount
-		if w == 0 {
-			w = 1
+		EventKind.Watermark -> {
+			out.ExpiredTransfers = p.Window.AdvanceWatermark(ev.TsMs, p.WindowMs, &p.dEdges)
+			p.expireVolume(p.Window.Watermark)
 		}
-		_ = p.dWhite.Add(ev.From, w)
-	} else if ev.Kind == EvWatermark {
-		out.ExpiredTransfers = p.Window.AdvanceWatermark(ev.TsMs, p.WindowMs, &p.dEdges)
-		p.expireVolume(p.Window.Watermark)
 	}
 
 	// Incremental DBSP propagation:
@@ -159,7 +173,7 @@ func (p *FraudPipeline) Apply(ev Event, out *StepDelta) {
 	p.WindowVolume.Step(&p.dVol)
 	p.EventsApplied++
 
-	for i := usize(0); i < out.AlertDeltas.Count; i++ {
+	for i := range out.AlertDeltas.Count {
 		if out.AlertDeltas.Entries[i].Weight > 0 {
 			p.AlertsRaised++
 		} else if out.AlertDeltas.Entries[i].Weight < 0 {
