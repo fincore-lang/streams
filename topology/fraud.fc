@@ -222,7 +222,7 @@ func EvaluateHighValueAlerts(
 	whitelisted const []u64,
 	out []u64,
 ) usize {
-	return flow[256] {
+	return datalog[256] {
 		sanctioned(x)     <- sanctioned
 		transfer(f, t, a) <- for e in transfers { (e.From, e.To, e.Amount) }
 		whitelisted(x)    <- whitelisted
@@ -236,9 +236,9 @@ func EvaluateHighValueAlerts(
 }
 
 // FraudRiskScore computes multi-hop risk through a first-class differentiable
-// `flow[f64, 4]` block (`risk(3) = wDirect + wHop^2`).
+// `datalog[f64, 4]` block (`risk(3) = wDirect + wHop^2`).
 func FraudRiskScore(wHop f64, wDirect f64) f64 {
-	return flow[f64, 4] {
+	return datalog[f64, 4] {
 		seed(1)    = 1.0.
 		edge(1, 2) = wHop.
 		edge(2, 3) = wHop.
@@ -257,7 +257,7 @@ func fraudCalibrationLoss(wHop f64, wDirect f64) f64 {
 }
 
 // CalibrateFraudWeights trains `(wHop, wDirect)` via reverse-mode MIR `grad`
-// directly through `flow[f64, 4]` using zero-GC Adam2 in microseconds!
+// directly through `datalog[f64, 4]` using zero-GC Adam2 in microseconds!
 func CalibrateFraudWeights(initHop f64, initDir f64) (f64, f64) {
 	opt := ad.NewAdam2(0.02)
 	wHop := initHop
