@@ -122,7 +122,7 @@ func buildViewsJSON(jb *json.Builder[4096], pipe const *topology.FraudPipeline, 
 	jb.FieldBool("volume_spike", pipe.VolumeSpike)
 	jb.FieldUint("spikes_detected", pipe.SpikesDetected)
 	if bridge.Enabled {
-		jb.FieldStr("kafka_broker", bridge.Broker)
+		jb.FieldStr("kafka_broker", bridge.Broker())
 		jb.FieldUint("kafka_offset", u64(bridge.Offset))
 		jb.FieldBool("kafka_connected", bridge.Connected)
 	} else {
@@ -326,7 +326,7 @@ func Serve(io Stdio, net Net, sys Syscall, clock Clock, addr string, walPath str
 	var mn usize = 0
 	if bridge.Enabled {
 		mn = formatTo(msg[:], "finc-streams CSP listening on http://%s (kafka=%s in=%s out=%s wal=%s recovered=%d)\n",
-			addr, bridge.Broker, bridge.InTopic, bridge.OutTopic, walPath, u64(w.Journal.Count))
+			addr, bridge.Broker(), bridge.InTopic(), bridge.OutTopic(), walPath, u64(w.Journal.Count))
 	} else {
 		mn = formatTo(msg[:], "finc-streams CSP listening on http://%s (standalone wal=%s recovered=%d window=%dms)\n",
 			addr, walPath, u64(w.Journal.Count), pipe.WindowMs)

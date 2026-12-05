@@ -23,9 +23,12 @@ type DeltaLogEntry struct {
 
 type KafkaBridge struct {
 	Enabled       bool
-	Broker        string
-	InTopic       string
-	OutTopic      string
+	brokerBuf     [128]byte
+	brokerLen     usize
+	inTopicBuf    [128]byte
+	inTopicLen    usize
+	outTopicBuf   [128]byte
+	outTopicLen   usize
 	Partition     i32
 	Offset        i64
 	Connected     bool
@@ -37,6 +40,18 @@ type KafkaBridge struct {
 	parsedOffsets [kafka.MaxFetchedRecs]i64
 	deltaLog      [MaxDeltaLog]DeltaLogEntry
 	deltaLogCount usize
+}
+
+func (b const *KafkaBridge) Broker() string {
+	return string(b.brokerBuf[:b.brokerLen])
+}
+
+func (b const *KafkaBridge) InTopic() string {
+	return string(b.inTopicBuf[:b.inTopicLen])
+}
+
+func (b const *KafkaBridge) OutTopic() string {
+	return string(b.outTopicBuf[:b.outTopicLen])
 }
 
 func (b *KafkaBridge) recordDeltaEntry(seq u64, account u64, weight i64, watermarkMs u64) {
@@ -108,9 +123,9 @@ func (b *KafkaBridge) Init(broker string, inTopic string, outTopic string, parti
 	b.cli.Init()
 	b.deltaLogCount = 0
 	b.Enabled = len(broker) > 0
-	b.Broker = broker
-	b.InTopic = inTopic
-	b.OutTopic = outTopic
+	b.brokerLen = copy(b.brokerBuf[:], strView(broker))
+	b.inTopicLen = copy(b.inTopicBuf[:], strView(inTopic))
+	b.outTopicLen = copy(b.outTopicBuf[:], strView(outTopic))
 	b.Partition = partition
 	b.Offset = startOffset
 	b.Connected = false
@@ -121,13 +136,13 @@ func (b *KafkaBridge) ProduceInput(net Net, key const []byte, val const []byte) 
 	if !b.Enabled {
 		return ErrIO
 	}
-	conn, derr := kafka.Dial(net, b.Broker)
+	conn, derr := kafka.Dial(net, b.Broker())
 	if derr != nil {
 		b.Connected = false
 		return derr
 	}
 	defer conn.Close()
-	_, perr := b.cli.Produce(&conn, b.InTopic, b.Partition, key, val)
+	_, perr := b.cli.Produce(&conn, b.InTopic(), b.Partition, key, val)
 	if perr != nil {
 		b.Connected = false
 		return perr
@@ -144,7 +159,7 @@ func (b *KafkaBridge) emitAlertDeltasOn(conn *Conn, watermarkMs u64, d const *to
 		var vbuf [160]byte
 		vn := formatTo(vbuf[:], "{\"account\":%d,\"weight\":%d,\"watermark_ms\":%d}",
 			ae.Key, ae.Weight, watermarkMs)
-		_, _ = b.cli.Produce(conn, b.OutTopic, b.Partition, kbuf[:kn], vbuf[:vn])
+		_, _ = b.cli.Produce(conn, b.OutTopic(), b.Partition, kbuf[:kn], vbuf[:vn])
 	}
 }
 
@@ -159,7 +174,7 @@ func (b *KafkaBridge) drainOnConn(
 ) (usize, error) with Div, Unsafe {
 	lastDelta.ExpiredTransfers = 0
 	lastDelta.AlertDeltas.Reset()
-	rxLen, err := b.cli.Fetch(conn, b.InTopic, b.Partition, b.Offset, maxWaitMs, &b.batch)
+	rxLen, err := b.cli.Fetch(conn, b.InTopic(), b.Partition, b.Offset, maxWaitMs, &b.batch)
 	if err != nil {
 		b.Connected = false
 		return 0, err
@@ -213,7 +228,7 @@ func (b *KafkaBridge) DrainOnce(
 	if !b.Enabled {
 		return 0, nil
 	}
-	conn, derr := kafka.Dial(net, b.Broker)
+	conn, derr := kafka.Dial(net, b.Broker())
 	if derr != nil {
 		b.Connected = false
 		return 0, derr
