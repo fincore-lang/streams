@@ -119,15 +119,15 @@ func main(io Stdio, env Env, fs FS, net Net, sys Syscall, clock Clock) error wit
 		} else if strings.EqualStr(arg, "--headless") {
 			headless = true
 		} else if len(arg) > 8 && strings.Equal(arg[:8], strView("--serve=")) {
-			addr = bytesToStr(arg[8:])
+			addr = string(arg[8:])
 		} else if len(arg) > 6 && strings.Equal(arg[:6], strView("--wal=")) {
-			walPath = bytesToStr(arg[6:])
+			walPath = string(arg[6:])
 		} else if len(arg) > 8 && strings.Equal(arg[:8], strView("--kafka=")) {
-			kafkaBroker = bytesToStr(arg[8:])
+			kafkaBroker = string(arg[8:])
 		} else if len(arg) > 11 && strings.Equal(arg[:11], strView("--in-topic=")) {
-			inTopic = bytesToStr(arg[11:])
+			inTopic = string(arg[11:])
 		} else if len(arg) > 12 && strings.Equal(arg[:12], strView("--out-topic=")) {
-			outTopic = bytesToStr(arg[12:])
+			outTopic = string(arg[12:])
 		}
 	}
 
