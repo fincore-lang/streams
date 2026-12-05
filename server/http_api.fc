@@ -57,10 +57,10 @@ func sendJSON(conn *Conn, status string, body const []byte) error with Div {
 func parseContentLength(hdr const []byte) usize {
 	pos := usize(0)
 	found := false
-	if idx, ok := strings.Index(hdr, strView("Content-Length:")); ok {
+	if idx, ok := strings.Index(hdr, const []byte("Content-Length:")); ok {
 		pos = idx + 15
 		found = true
-	} else if idx2, ok2 := strings.Index(hdr, strView("content-length:")); ok2 {
+	} else if idx2, ok2 := strings.Index(hdr, const []byte("content-length:")); ok2 {
 		pos = idx2 + 15
 		found = true
 	}
@@ -93,7 +93,7 @@ func readHTTPRequest(conn *Conn, buf []byte) usize with Div {
 		}
 		total += n
 		if !haveHdr {
-			if idx, found := strings.Index(buf[:total], strView("\r\n\r\n")); found {
+			if idx, found := strings.Index(buf[:total], const []byte("\r\n\r\n")); found {
 				haveHdr = true
 				hdrEnd = idx + 4
 				contentLen = parseContentLength(buf[:idx])
@@ -199,20 +199,20 @@ func buildViewsJSON(jb *json.Builder[4096], pipe const *topology.FraudPipeline, 
 func handlePostEvent(jb *json.Builder[4096], evDelta *topology.StepDelta, net Net, sys Syscall, walPath string, pipe *topology.FraudPipeline, w *wal.EventWAL, bridge *KafkaBridge, body const []byte) (const []byte, bool) with Div, Unsafe {
 	ev, ok := parseEventJSON(body)
 	if !ok {
-		return strView("{\"error\":\"invalid event JSON (need kind: transfer|sanction|whitelist|watermark)\"}\n"), false
+		return const []byte("{\"error\":\"invalid event JSON (need kind: transfer|sanction|whitelist|watermark)\"}\n"), false
 	}
 
 	if bridge.Enabled {
 		kindKey, _ := json.GetString(body, "kind")
 		if err := bridge.ProduceInput(net, kindKey, body); err != nil {
-			return strView("{\"error\":\"kafka broker produce failed\"}\n"), false
+			return const []byte("{\"error\":\"kafka broker produce failed\"}\n"), false
 		}
 		if _, err := bridge.DrainOnce(net, sys, walPath, pipe, w, 100, evDelta); err != nil {
-			return strView("{\"error\":\"kafka broker drain failed\"}\n"), false
+			return const []byte("{\"error\":\"kafka broker drain failed\"}\n"), false
 		}
 	} else {
 		if err := w.AppendSync(sys, walPath, ev); err != nil {
-			return strView("{\"error\":\"wal append failed\"}\n"), false
+			return const []byte("{\"error\":\"wal append failed\"}\n"), false
 		}
 		pipe.Apply(ev, evDelta)
 		bridge.recordStepDeltas(u64(w.Journal.HeadSeq), pipe.Window.Watermark, evDelta)
@@ -267,22 +267,22 @@ func serveHTTPLoop(ln Listener, clock Clock, reqCh *chan.Chan[8, HttpReq], respC
 		rn := readHTTPRequest(&conn, reqBuf[:])
 		if rn > 0 {
 			req := reqBuf[:rn]
-			if strings.HasPrefix(req, strView("GET / ")) || strings.HasPrefix(req, strView("GET /index.html")) {
+			if strings.HasPrefix(req, const []byte("GET / ")) || strings.HasPrefix(req, const []byte("GET /index.html")) {
 				_ = sendResp(&conn, "200 OK", "text/html; charset=utf-8", uiHTML)
-			} else if strings.HasPrefix(req, strView("GET /health")) {
-				_ = sendJSON(&conn, "200 OK", strView("{\"ok\":true,\"engine\":\"finc-streams-dbsp-csp\"}\n"))
-			} else if strings.HasPrefix(req, strView("GET /views")) {
+			} else if strings.HasPrefix(req, const []byte("GET /health")) {
+				_ = sendJSON(&conn, "200 OK", const []byte("{\"ok\":true,\"engine\":\"finc-streams-dbsp-csp\"}\n"))
+			} else if strings.HasPrefix(req, const []byte("GET /views")) {
 				_ = reqCh.Send(HttpReq{Kind: ReqViews})
 				tm := chan.After(clock, 2_000_000_000)
 				select {
 				case resp := <-respCh:
 					_ = sendJSON(&conn, "200 OK", resp.Data[:resp.Len])
 				case <-tm:
-					_ = sendJSON(&conn, "504 Gateway Timeout", strView("{\"error\":\"engine timeout\"}\n"))
+					_ = sendJSON(&conn, "504 Gateway Timeout", const []byte("{\"error\":\"engine timeout\"}\n"))
 				}
-			} else if strings.HasPrefix(req, strView("POST /events")) {
+			} else if strings.HasPrefix(req, const []byte("POST /events")) {
 				body := req[:0]
-				if idx, found := strings.Index(req, strView("\r\n\r\n")); found {
+				if idx, found := strings.Index(req, const []byte("\r\n\r\n")); found {
 					body = req[idx+4:]
 				}
 				var hr HttpReq
@@ -305,10 +305,10 @@ func serveHTTPLoop(ln Listener, clock Clock, reqCh *chan.Chan[8, HttpReq], respC
 						_ = sendJSON(&conn, "400 Bad Request", resp.Data[:resp.Len])
 					}
 				case <-tm:
-					_ = sendJSON(&conn, "504 Gateway Timeout", strView("{\"error\":\"engine timeout\"}\n"))
+					_ = sendJSON(&conn, "504 Gateway Timeout", const []byte("{\"error\":\"engine timeout\"}\n"))
 				}
 			} else {
-				_ = sendJSON(&conn, "404 Not Found", strView("{\"error\":\"use GET /, GET /views, GET /health, or POST /events\"}\n"))
+				_ = sendJSON(&conn, "404 Not Found", const []byte("{\"error\":\"use GET /, GET /views, GET /health, or POST /events\"}\n"))
 			}
 		}
 		_ = conn.Close()

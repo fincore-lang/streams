@@ -123,9 +123,9 @@ func (b *KafkaBridge) Init(broker string, inTopic string, outTopic string, parti
 	b.cli.Init()
 	b.deltaLogCount = 0
 	b.Enabled = len(broker) > 0
-	b.brokerLen = copy(b.brokerBuf[:], strView(broker))
-	b.inTopicLen = copy(b.inTopicBuf[:], strView(inTopic))
-	b.outTopicLen = copy(b.outTopicBuf[:], strView(outTopic))
+	b.brokerLen = copy(b.brokerBuf[:], const []byte(broker))
+	b.inTopicLen = copy(b.inTopicBuf[:], const []byte(inTopic))
+	b.outTopicLen = copy(b.outTopicBuf[:], const []byte(outTopic))
 	b.Partition = partition
 	b.Offset = startOffset
 	b.Connected = false

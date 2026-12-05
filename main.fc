@@ -16,7 +16,7 @@ func runSelfTest(io Stdio, fs FS, sys Syscall) error with Unsafe {
 	var delta topology.StepDelta
 	testWal := "/tmp/finc_streams_selftest.wal"
 	// Clean start via atomic empty truncate (no Exec needed!)
-	_ = fs.WriteFile(testWal, strView(""))
+	_ = fs.WriteFile(testWal, const []byte(""))
 	pipe.Init(5000)
 	evWal.Reset()
 
@@ -111,22 +111,22 @@ func main(io Stdio, env Env, fs FS, net Net, sys Syscall, clock Clock) error wit
 
 	argc := env.ArgsCount()
 	for i := usize(1); i < argc; i++ {
-		arg := strView(env.Arg(i))
+		arg := const []byte(env.Arg(i))
 		if strings.EqualStr(arg, "--test") || strings.EqualStr(arg, "-t") {
 			selfTest = true
 		} else if strings.EqualStr(arg, "--bench") {
 			benchMode = true
 		} else if strings.EqualStr(arg, "--headless") {
 			headless = true
-		} else if len(arg) > 8 && strings.Equal(arg[:8], strView("--serve=")) {
+		} else if len(arg) > 8 && strings.Equal(arg[:8], const []byte("--serve=")) {
 			addr = string(arg[8:])
-		} else if len(arg) > 6 && strings.Equal(arg[:6], strView("--wal=")) {
+		} else if len(arg) > 6 && strings.Equal(arg[:6], const []byte("--wal=")) {
 			walPath = string(arg[6:])
-		} else if len(arg) > 8 && strings.Equal(arg[:8], strView("--kafka=")) {
+		} else if len(arg) > 8 && strings.Equal(arg[:8], const []byte("--kafka=")) {
 			kafkaBroker = string(arg[8:])
-		} else if len(arg) > 11 && strings.Equal(arg[:11], strView("--in-topic=")) {
+		} else if len(arg) > 11 && strings.Equal(arg[:11], const []byte("--in-topic=")) {
 			inTopic = string(arg[11:])
-		} else if len(arg) > 12 && strings.Equal(arg[:12], strView("--out-topic=")) {
+		} else if len(arg) > 12 && strings.Equal(arg[:12], const []byte("--out-topic=")) {
 			outTopic = string(arg[12:])
 		}
 	}
