@@ -1,6 +1,6 @@
 // finc-streams — Zero-GC Incremental Streaming Datalog (DBSP) Engine
 // with O_APPEND + fdatasync(2) WAL crash recovery and live HTTP/JSON API.
-package main with Stdio, Env, FS, Net, Syscall, Clock, Div, Unsafe
+package main with Stdio, Env, FS, Net, Syscall, Clock, Guarded, Unsafe
 
 import (
 	"std/os"
@@ -99,7 +99,7 @@ func runBench(io Stdio, clock Clock) error {
 	return io.WriteStdout(out[:n])
 }
 
-func main(io Stdio, env Env, fs FS, net Net, sys Syscall, clock Clock) error with Div, Unsafe {
+func main(io Stdio, env Env, fs FS, net Net, sys Syscall, clock Clock) error with Guarded, Unsafe {
 	addr := "127.0.0.1:8080"
 	walPath := "finc-streams.wal"
 	kafkaBroker := ""

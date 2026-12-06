@@ -2,7 +2,7 @@
 // topic, commits to the local O_APPEND+fdatasync WAL, propagates incrementally
 // through the pure DBSP Datalog pipeline, and produces exact +/-1 Δalert events
 // to an output topic!
-package server with Net, Listener, Stdio, Syscall, Clock, Div, Unsafe
+package server with Net, Listener, Stdio, Syscall, Clock, Guarded, Unsafe
 
 import (
 	"std/json"
@@ -132,7 +132,7 @@ func (b *KafkaBridge) Init(broker string, inTopic string, outTopic string, parti
 }
 
 // ProduceInput writes one raw JSON event frame to Redpanda/Kafka `InTopic`.
-func (b *KafkaBridge) ProduceInput(net Net, key const []byte, val const []byte) error with Div {
+func (b *KafkaBridge) ProduceInput(net Net, key const []byte, val const []byte) error with Guarded {
 	if !b.Enabled {
 		return ErrIO
 	}
@@ -151,7 +151,7 @@ func (b *KafkaBridge) ProduceInput(net Net, key const []byte, val const []byte) 
 	return nil
 }
 
-func (b *KafkaBridge) emitAlertDeltasOn(conn *Conn, watermarkMs u64, d const *topology.StepDelta) with Div {
+func (b *KafkaBridge) emitAlertDeltasOn(conn *Conn, watermarkMs u64, d const *topology.StepDelta) with Guarded {
 	for ai := usize(0); ai < d.AlertDeltas.Count; ai++ {
 		ae := d.AlertDeltas.Entries[ai]
 		var kbuf [32]byte
@@ -171,7 +171,7 @@ func (b *KafkaBridge) drainOnConn(
 	w *wal.EventWAL,
 	maxWaitMs i32,
 	lastDelta *topology.StepDelta,
-) (usize, error) with Div, Unsafe {
+) (usize, error) with Guarded, Unsafe {
 	lastDelta.ExpiredTransfers = 0
 	lastDelta.AlertDeltas.Reset()
 	rxLen, err := b.cli.Fetch(conn, b.InTopic(), b.Partition, b.Offset, maxWaitMs, &b.batch)
@@ -222,7 +222,7 @@ func (b *KafkaBridge) DrainOnce(
 	w *wal.EventWAL,
 	maxWaitMs i32,
 	lastDelta *topology.StepDelta,
-) (usize, error) with Div, Unsafe {
+) (usize, error) with Guarded, Unsafe {
 	lastDelta.ExpiredTransfers = 0
 	lastDelta.AlertDeltas.Reset()
 	if !b.Enabled {
@@ -239,7 +239,7 @@ func (b *KafkaBridge) DrainOnce(
 
 // RunKafkaStream runs a headless Kafka/Redpanda binary wire worker loop over a
 // single persistent TCP connection.
-func RunKafkaStream(io Stdio, net Net, sys Syscall, broker string, inTopic string, outTopic string, partition i32, walPath string, pipe *topology.FraudPipeline, w *wal.EventWAL) error with Div, Unsafe {
+func RunKafkaStream(io Stdio, net Net, sys Syscall, broker string, inTopic string, outTopic string, partition i32, walPath string, pipe *topology.FraudPipeline, w *wal.EventWAL) error with Guarded, Unsafe {
 	var bridge KafkaBridge
 	bridge.Init(broker, inTopic, outTopic, partition, i64(w.Journal.Count))
 	conn := kafka.Dial(net, broker)?

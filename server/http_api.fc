@@ -2,7 +2,7 @@
 // HTTP/1.1 API (`GET /` live dashboard, `POST /events`, `GET /views`, `GET /health`),
 // powered by FinCore v0.13 CSP concurrency (`NewFiberScope` + bounded `chan.Chan` +
 // Go-style `select` + zero-alloc stack `chan.After` & `chan.NewTicker`).
-package server with Net, Listener, Stdio, Syscall, Clock, Div, Unsafe
+package server with Net, Listener, Stdio, Syscall, Clock, Guarded, Unsafe
 
 import (
 	"std/chan"
@@ -31,7 +31,7 @@ type HttpResp struct {
 	Data [4096]byte
 }
 
-func writeAll(conn *Conn, data const []byte) error with Div {
+func writeAll(conn *Conn, data const []byte) error with Guarded {
 	for rem := data; len(rem) > 0; {
 		n := (*conn).Write(rem)?
 		if n == 0 {
@@ -42,7 +42,7 @@ func writeAll(conn *Conn, data const []byte) error with Div {
 	return nil
 }
 
-func sendResp(conn *Conn, status string, contentType string, body const []byte) error with Div {
+func sendResp(conn *Conn, status string, contentType string, body const []byte) error with Guarded {
 	var hdr [256]byte
 	hn := formatTo(hdr[:], "HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
 		status, contentType, u64(len(body)))
@@ -50,7 +50,7 @@ func sendResp(conn *Conn, status string, contentType string, body const []byte) 
 	return writeAll(conn, body)
 }
 
-func sendJSON(conn *Conn, status string, body const []byte) error with Div {
+func sendJSON(conn *Conn, status string, body const []byte) error with Guarded {
 	return sendResp(conn, status, "application/json", body)
 }
 
@@ -81,7 +81,7 @@ func parseContentLength(hdr const []byte) usize {
 	return val
 }
 
-func readHTTPRequest(conn *Conn, buf []byte) usize with Div {
+func readHTTPRequest(conn *Conn, buf []byte) usize with Guarded {
 	total := usize(0)
 	hdrEnd := usize(0)
 	haveHdr := false
@@ -196,7 +196,7 @@ func buildViewsJSON(jb *json.Builder[4096], pipe const *topology.FraudPipeline, 
 	return jb.Bytes()
 }
 
-func handlePostEvent(jb *json.Builder[4096], evDelta *topology.StepDelta, net Net, sys Syscall, walPath string, pipe *topology.FraudPipeline, w *wal.EventWAL, bridge *KafkaBridge, body const []byte) (const []byte, bool) with Div, Unsafe {
+func handlePostEvent(jb *json.Builder[4096], evDelta *topology.StepDelta, net Net, sys Syscall, walPath string, pipe *topology.FraudPipeline, w *wal.EventWAL, bridge *KafkaBridge, body const []byte) (const []byte, bool) with Guarded, Unsafe {
 	ev, ok := parseEventJSON(body)
 	if !ok {
 		return const []byte("{\"error\":\"invalid event JSON (need kind: transfer|sanction|whitelist|watermark)\"}\n"), false
@@ -253,7 +253,7 @@ func makeResp(ok bool, src const []byte) HttpResp {
 	return r
 }
 
-func serveHTTPLoop(ln Listener, clock Clock, reqCh *chan.Chan[8, HttpReq], respCh *chan.Chan[8, HttpResp]) with Div {
+func serveHTTPLoop(ln Listener, clock Clock, reqCh *chan.Chan[8, HttpReq], respCh *chan.Chan[8, HttpResp]) with Guarded {
 	defer ln.Close()
 	var reqBuf [4096]byte
 	for {
@@ -319,7 +319,7 @@ func serveHTTPLoop(ln Listener, clock Clock, reqCh *chan.Chan[8, HttpReq], respC
 //   - Spawned HTTP fiber (`NewFiberScope`): serves embedded dashboard & routes API calls over bounded `Chan`.
 //   - Main Engine Actor (Go-style `select`): owns `FraudPipeline` + `EventWAL` + `KafkaBridge` with ZERO
 //     shared mutable state, handling HTTP requests and automatic 50ms background Kafka topic polling!
-func Serve(io Stdio, net Net, sys Syscall, clock Clock, addr string, walPath string, pipe *topology.FraudPipeline, w *wal.EventWAL, bridge *KafkaBridge) error with Div, Unsafe {
+func Serve(io Stdio, net Net, sys Syscall, clock Clock, addr string, walPath string, pipe *topology.FraudPipeline, w *wal.EventWAL, bridge *KafkaBridge) error with Guarded, Unsafe {
 	ln := net.ListenTCP(addr)?
 
 	var msg [320]byte
@@ -339,7 +339,7 @@ func Serve(io Stdio, net Net, sys Syscall, clock Clock, addr string, walPath str
 	scope s := NewFiberScope(2, 2) {
 		pReq := &reqCh
 		pResp := &respCh
-		_ = s.Go(func() with Div {
+		_ = s.Go(func() with Guarded {
 			serveHTTPLoop(ln, clock, pReq, pResp)
 		})
 
