@@ -7,7 +7,7 @@
 //   alert(Acc)          :- tainted(Acc), !whitelisted(Acc)
 //   volume(Acc)         =  incremental Z-Set sum of incoming transfer amounts
 //
-// Sealed `pure`: compiler (`E5004`) proves zero I/O, zero Net, zero FS, zero Div.
+// Sealed `pure`: compiler (`E5004`) proves zero I/O, zero Net, zero FS, zero Guarded.
 package topology pure
 
 import (
@@ -21,8 +21,8 @@ import (
 const fraudDL = embed("fraud.dl")
 const FraudPlan = datalog.Compile(fraudDL)
 
-type TransferTuple = El(datalog.Relation(fraudDL, "transfer"))
-type AlertTuple = El(datalog.Relation(fraudDL, "alert"))
+type TransferTuple = datalog.Relation(fraudDL, "transfer")
+type AlertTuple = datalog.Relation(fraudDL, "alert")
 
 type EventKind enum u8 {
 	None      = 0
