@@ -1,6 +1,6 @@
 // Package server exposes the live DBSP Streaming Datalog engine over a zero-GC
 // HTTP/1.1 API (`GET /` live dashboard, `POST /events`, `GET /views`, `GET /health`),
-// powered by FinCore v0.13 CSP concurrency (`NewFiberScope` + bounded `chan.Chan` +
+// powered by FinCore structured concurrency (`NewScope` + bounded `chan.Chan` +
 // Go-style `select` + zero-alloc stack `chan.After` & `chan.NewTicker`).
 package server with Net, Listener, Stdio, Syscall, Clock, Guarded, Unsafe
 
@@ -316,7 +316,7 @@ func serveHTTPLoop(ln Listener, clock Clock, reqCh *chan.Chan[8, HttpReq], respC
 }
 
 // Serve runs the CSP multi-fiber DBSP streaming server:
-//   - Spawned HTTP fiber (`NewFiberScope`): serves embedded dashboard & routes API calls over bounded `Chan`.
+//   - Spawned HTTP worker (`NewScope`): serves embedded dashboard & routes API calls over bounded `Chan`.
 //   - Main Engine Actor (Go-style `select`): owns `FraudPipeline` + `EventWAL` + `KafkaBridge` with ZERO
 //     shared mutable state, handling HTTP requests and automatic 50ms background Kafka topic polling!
 func Serve(io Stdio, net Net, sys Syscall, clock Clock, addr string, walPath string, pipe *topology.FraudPipeline, w *wal.EventWAL, bridge *KafkaBridge) error with Guarded, Unsafe {
@@ -336,7 +336,7 @@ func Serve(io Stdio, net Net, sys Syscall, clock Clock, addr string, walPath str
 	var reqCh chan.Chan[8, HttpReq]
 	var respCh chan.Chan[8, HttpResp]
 
-	scope s := NewFiberScope(2, 2) {
+	scope s := NewScope(2) {
 		pReq := &reqCh
 		pResp := &respCh
 		_ = s.Go(func() with Guarded {
