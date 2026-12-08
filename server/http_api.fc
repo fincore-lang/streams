@@ -2,7 +2,7 @@
 // HTTP/1.1 API (`GET /` live dashboard, `POST /events`, `GET /views`, `GET /health`),
 // powered by FinCore structured concurrency (`NewScope` + bounded `chan.Chan` +
 // Go-style `select` + zero-alloc stack `chan.After` & `chan.NewTicker`).
-package server with Net, Listener, Stdio, Syscall, Clock, Guarded, Unsafe
+package server with Net, Listener, Stdio, Syscall, Clock, Guarded
 
 import (
 	"std/chan"
@@ -196,7 +196,7 @@ func buildViewsJSON(jb *json.Builder[4096], pipe const *topology.FraudPipeline, 
 	return jb.Bytes()
 }
 
-func handlePostEvent(jb *json.Builder[4096], evDelta *topology.StepDelta, net Net, sys Syscall, walPath string, pipe *topology.FraudPipeline, w *wal.EventWAL, bridge *KafkaBridge, body const []byte) (const []byte, bool) with Guarded, Unsafe {
+func handlePostEvent(jb *json.Builder[4096], evDelta *topology.StepDelta, net Net, sys Syscall, walPath string, pipe *topology.FraudPipeline, w *wal.EventWAL, bridge *KafkaBridge, body const []byte) (const []byte, bool) with Guarded {
 	ev, ok := parseEventJSON(body)
 	if !ok {
 		return const []byte("{\"error\":\"invalid event JSON (need kind: transfer|sanction|whitelist|watermark)\"}\n"), false
@@ -319,7 +319,7 @@ func serveHTTPLoop(ln Listener, clock Clock, reqCh *chan.Chan[8, HttpReq], respC
 //   - Spawned HTTP worker (`NewScope`): serves embedded dashboard & routes API calls over bounded `Chan`.
 //   - Main Engine Actor (Go-style `select`): owns `FraudPipeline` + `EventWAL` + `KafkaBridge` with ZERO
 //     shared mutable state, handling HTTP requests and automatic 50ms background Kafka topic polling!
-func Serve(io Stdio, net Net, sys Syscall, clock Clock, addr string, walPath string, pipe *topology.FraudPipeline, w *wal.EventWAL, bridge *KafkaBridge) error with Guarded, Unsafe {
+func Serve(io Stdio, net Net, sys Syscall, clock Clock, addr string, walPath string, pipe *topology.FraudPipeline, w *wal.EventWAL, bridge *KafkaBridge) error with Guarded {
 	ln := net.ListenTCP(addr)?
 
 	var msg [320]byte

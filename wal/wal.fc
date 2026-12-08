@@ -2,7 +2,7 @@
 // for finc-streams using `std/durable` framing + `std/os` syscalls.
 //
 // Capability ceiling: `FS, Syscall, Unsafe` ONLY (zero Net, zero Exec, zero Div!).
-package wal with FS, Syscall, Unsafe
+package wal with FS, Syscall
 
 import (
 	"std/os"
@@ -73,7 +73,7 @@ func (w *EventWAL) Reset() {
 
 // AppendSync commits `ev` to the in-memory journal and durably appends ONLY the
 // new record to `path` via Linux O_APPEND + fdatasync(2) (O(1) I/O per event!).
-func (w *EventWAL) AppendSync(sys Syscall, path string, ev topology.Event) error with Unsafe {
+func (w *EventWAL) AppendSync(sys Syscall, path string, ev topology.Event) error {
 	cap := os.Root(sys)
 	if !w.HeaderWritten && w.Journal.Count == 0 {
 		var hdr [8]byte
